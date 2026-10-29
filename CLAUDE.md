@@ -1,0 +1,89 @@
+# CLAUDE.md: Closed-Loop Route Remediation (T06)
+
+Course project (Otomasi Jaringan & SDN). An agent loop on the Linux host monitors
+a Mininet network of FRRouting routers. When an intent is violated (e.g. the
+primary link degrades), the anomaly goes to a cloud LLM (Groq), which proposes a
+local-preference change via tool calling. A proposal is applied **only after
+passing a local rule-checker**, atomically via vtysh, then verified; on failed
+verification the config is rolled back.
+
+## Working agreement (from the user)
+- Explain to the user in **Bahasa Indonesia**; code identifiers/comments in English.
+- Validate small before scaling. Every phase has a done-criterion proven by a real
+  command/test run. Show real output, never claim success without evidence.
+- Comments explain *why*, not just *what*.
+- On failure: explain the root cause before trying another fix.
+- Ask before installing system packages or running sudo commands that change the
+  system. Stop at the end of each phase and wait for the user.
+- Design decisions below are final: do not change them without asking.
+
+## Final design decisions
+- **LLM:** `openai/gpt-oss-20b` on Groq (Llama-3.1-8B deprecated by Groq 2026-08-16).
+  Client must be model-agnostic: Groq is OpenAI-compatible, model = config string.
+- **Free-tier limits gpt-oss-20b:** 30 RPM, 1K RPD, 8K TPM, 200K TPD. Rate limiter is
+  two-dimensional (requests AND tokens per minute), safety margin ~25 RPM / ~7K TPM.
+  On HTTP 429 honor `retry-after`, then exponential backoff + jitter as fallback.
+- **Remediation scope:** egress traffic h1 → h2 only. Local-pref only affects AS exit
+  selection.
+- **Target topology (Phase 2):**
+  - AS65001: R3 (core, to h1), R1 (edge A), R2 (edge B). OSPF + iBGP full mesh.
+  - R1 ↔ R4 (ISP-A, AS65002) primary, local-pref 200.
+  - R2 ↔ R5 (ISP-B, AS65003) backup, local-pref 100.
+  - R4 and R5 both connect to R6 (AS65004), which connects to h2.
+- **Telemetry:** tc-netem loss is NOT visible in interface error counters
+  (`ip -s link`). Detect via active probing (fping/ping per link) and
+  `tc -s qdisc` (dropped field).
+- **Agent tools (3):** `query_bgp_routes(router_id)`, `get_link_packet_loss(interface_id)`,
+  `apply_local_preference(router_id, prefix, preference_val)`. Tool output is
+  summarized: parse vtysh JSON, send only relevant fields (token budget).
+- **Non-AI baseline first:** a threshold script using the SAME rule-checker,
+  executor and rollback as the agent.
+- **Secrets:** `GROQ_API_KEY` in `.env` (gitignored). Never write the key to a
+  committed file or to logs.
+
+## Environment facts (verified 2026-10-29)
+- Ubuntu 22.04.5 bare metal, kernel 6.8, 16 vCPU, 15 GiB RAM. Mininet 2.3.0,
+  FRR 8.1 (Ubuntu pkg), Python 3.10.12, sch_netem, iperf3, fping present.
+- The host's own `frr` systemd service is active. `vtysh` without `-N` reaches IT,
+  not a Mininet router.
+- sudo needs a password, but a NOPASSWD rule (/etc/sudoers.d/route-remediation)
+  allows `sudo -n /usr/bin/mn` and `sudo -n .venv/bin/python ...`. Run tests with:
+  `sudo -n .venv/bin/python -m pytest tests -v -s -p no:cacheprovider`.
+- Venv uses `--system-site-packages` (mininet from apt). Always pip install with
+  `PYTHONNOUSERSITE=1`: otherwise pip treats packages in ~/.local as satisfied,
+  and root (which doesn't see ~/.local) fails with ModuleNotFoundError.
+
+## Implementation notes / gotchas (learned in Phase 1)
+- One FRR instance per router via `-N <name>` (pathspace): sockets/pids in
+  `/var/run/frr/<name>/`, config in `/tmp/frr/<name>/` (`gateway.vtysh.CONF_DIR`).
+  vtysh must always use `--config_dir /tmp/frr -N <name>`. Daemons are started with
+  node.cmd (inside the netns); vtysh works from the host (unix sockets are fs objects).
+- Daemons must run as user `frr` (default). `-u root` fails: "root is not part of vty group".
+- `vtysh.conf` per router must set `hostname <name>`, else the host's hostname
+  leaks into `show running-config`.
+- FRR 8.1 eBGP: `no bgp ebgp-requires-policy` needed, else routes are dropped.
+- `show bgp ipv4 unicast <p> json`: `locPrf` is ABSENT when no LOCAL_PREF attr →
+  effective value = default 100. Summary JSON has `as`/`peers` at top level.
+- **frr-reload 8.1 danger:** if the target file fails `vtysh -m -f` parsing, it
+  proceeds with an EMPTY target and deletes the whole running config.
+  `restore_config` validates first; snapshots strip the "Building configuration" banner.
+- `router bgp` without ASN enters the default instance (used by apply_local_pref).
+- Dev-only: Claude can iterate without sudo using a user-namespace sandbox
+  (`unshare -Urnm`, tmpfs over /var/run/frr,/etc/frr,/var/tmp,/tmp, bind-mounted
+  passwd/group mapping frr→uid 0). Final proof must still be a real `sudo` run.
+
+## Roadmap
+- [x] **Phase 0:** env check, repo scaffold, venv, this file.
+- [x] **Phase 1** (7/7 tests pass as real root, 2026-10-29): 2-router testbed `h1–R1(65001)–R2(65002)–h2`, eBGP;
+  `gateway/vtysh.py` (vtysh, get_best_path, snapshot/restore_config,
+  apply_local_pref); `tests/test_phase1.py`.
+- [ ] **Phase 2:** 6-router topology above (OSPF + iBGP + eBGP, lp 200/100).
+- [ ] **Phase 3:** telemetry (fping per link, `tc -s qdisc`) + 3 fault scripts:
+  gradual loss ramp; metric error (backup local-pref wrongly set to 300); link flap.
+- [ ] **Phase 4:** non-AI closed loop: threshold → rule-checker → atomic apply →
+  post-check → rollback.
+- [ ] **Phase 5:** agent zero-shot & ReAct (test with mock tools first), Groq
+  client + 2-D rate limiter.
+- [ ] **Phase 6:** local SLM baseline.
+- [ ] **Phase 7:** experiment runner + JSONL logs.
+- [ ] **Phase 8:** analysis.

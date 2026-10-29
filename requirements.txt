@@ -1,0 +1,6 @@
+# Mininet comes from apt (python3-mininet); the venv is created with
+# --system-site-packages so it can import it.
+pytest>=7
+# Added now because Phase 5 needs them; Groq is OpenAI-compatible.
+openai>=1.0
+python-dotenv>=1.0

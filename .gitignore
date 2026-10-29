@@ -1,0 +1,8 @@
+# Secrets: GROQ_API_KEY lives here, never commit it.
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc
+# Experiment output (JSONL logs etc.) is regenerated, not versioned.
+experiments/out/
