@@ -115,20 +115,32 @@ def apply_local_pref(node, neighbor_ip, prefix, value):
         raise ValueError(f"local-pref out of range: {value}")
 
     tag = neighbor_ip.replace(".", "-")
-    pl, rm = f"RR-LP-PFX-{tag}", f"RR-LP-IN-{tag}"
+    pl = f"RR-LP-PFX-{tag}"
+    # If the neighbor already has an inbound route-map (e.g. the baseline ISP-A-IN
+    # setting lp 200), insert our entry INTO it at seq 5 instead of replacing the
+    # map: the baseline policy then stays intact for every other prefix.
+    # Contract: baseline route-maps use seq > 5; seq 5 belongs to this function.
+    info = vtysh(node, f"show bgp neighbors {neighbor_ip} json", json_out=True)
+    rm = (info.get(neighbor_ip, {}).get("addressFamilyInfo", {}).get("ipv4Unicast", {})
+          .get("routeMapForIncomingAdvertisements"))
+    own_map = rm is None
+    rm = rm or f"RR-LP-IN-{tag}"
     # ponytail: one managed prefix per neighbor (seq 5 is overwritten on each call).
     # Enough for the h1->h2 egress scope; per-prefix seq numbers if that grows.
     cmds = [
         "configure terminal",
         f"ip prefix-list {pl} seq 5 permit {prefix}",
-        f"route-map {rm} permit 10",
+        f"route-map {rm} permit 5",
         f"match ip address prefix-list {pl}",
         f"set local-preference {value}",
         "exit",
+    ]
+    if own_map:
         # Route-maps end in an implicit deny: without this entry every other
-        # prefix from the neighbor would be dropped.
-        f"route-map {rm} permit 20",
-        "exit",
+        # prefix from the neighbor would be dropped. Never added to an existing
+        # map: an empty permit there would short-circuit the baseline entries.
+        cmds += [f"route-map {rm} permit 1000", "exit"]
+    cmds += [
         "router bgp",  # no ASN: FRR enters the (single) default instance
         "address-family ipv4 unicast",
         f"neighbor {neighbor_ip} route-map {rm} in",
