@@ -4,31 +4,19 @@
 """
 import os
 import sys
-import time
 
 import pytest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from gateway.vtysh import (VtyshError, apply_local_pref, get_best_path,  # noqa: E402
                            restore_config, snapshot_config, vtysh)
+from conftest import wait_for  # noqa: E402
 from topo import two_router  # noqa: E402
 
 pytestmark = pytest.mark.skipif(os.geteuid() != 0, reason="Mininet needs root")
 
 H2_LAN, H1_LAN = "10.0.2.0/24", "10.0.1.0/24"
 R2_IP = "10.0.12.2"
-
-
-def wait_for(pred, timeout=30, interval=0.5, what="condition"):
-    """Poll instead of sleeping a fixed time: fast when things are fast, bounded when not."""
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        result = pred()
-        if result:
-            print(f"  [{what}] ok after {time.monotonic() - t0:.1f}s")
-            return result
-        time.sleep(interval)
-    raise AssertionError(f"timeout {timeout}s waiting for {what}")
 
 
 @pytest.fixture(scope="module")
