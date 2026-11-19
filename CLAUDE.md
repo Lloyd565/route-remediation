@@ -53,7 +53,7 @@ verification the config is rolled back.
   `PYTHONNOUSERSITE=1`: otherwise pip treats packages in ~/.local as satisfied,
   and root (which doesn't see ~/.local) fails with ModuleNotFoundError.
 
-## Implementation notes / gotchas (Phase 1–2)
+## Implementation notes / gotchas (Phase 1–3)
 - One FRR instance per router via `-N <name>` (pathspace): sockets/pids in
   `/var/run/frr/<name>/`, config in `/tmp/frr/<name>/` (`gateway.vtysh.CONF_DIR`).
   vtysh must always use `--config_dir /tmp/frr -N <name>`. Daemons are started with
@@ -85,6 +85,18 @@ verification the config is rolled back.
   for Phase 4 MTTR; add a soft-in clear after restore if it matters.
 - Isolation leak: ospfd writes `/var/run/frr/ospfd-gr.json` (path ignores `-N`), shared
   by all ospfd instances. Harmless while OSPF graceful-restart is NOT configured.
+- Run commands inside a router with `telemetry.probe.netexec(node, cmd)` (mnexec -a pid,
+  one process per call), NOT `node.cmd()`: node.cmd shares one shell per node and is not
+  thread-safe; faults run in threads concurrently with probes.
+- Telemetry verified: netem 20% on r1-r4 → fping loss ~20%, qdisc `dropped` > 0, while
+  /sys/.../statistics tx_errors/tx_dropped stay 0 (design premise confirmed).
+- Faults (`faults/inject.py`): netem on local egress of `r1-r4`; metric_error edits the
+  BASELINE seq 100 of ISP-B-IN (not seq 5, which is the remediation slot); link_flap
+  always ends with the link up. Metric error shows 0% link loss: loss-based detection
+  alone cannot catch it (needs a path/intent check).
+- Link flap: failover to backup ~0.2s after down (fast-external-failover), primary
+  back ~2s after link up (no connect-retry tuning needed).
+- Shared test helpers/fixture (`wait_for`, `six_net`, PRIMARY) live in `tests/conftest.py`.
 - Dev-only: Claude can iterate without sudo using a user-namespace sandbox
   (`unshare -Urnm`, tmpfs over /var/run/frr,/etc/frr,/var/tmp,/tmp, bind-mounted
   passwd/group mapping frr→uid 0). Final proof must still be a real `sudo` run.
@@ -96,8 +108,8 @@ verification the config is rolled back.
   apply_local_pref); `tests/test_phase1.py`.
 - [x] **Phase 2** (13/13 tests incl. Phase 1 pass as real root, 2026-11-19):
   `topo/six_router.py`, `topo/frr.py`, `tests/test_phase2.py`.
-- [ ] **Phase 3:** telemetry (fping per link, `tc -s qdisc`) + 3 fault scripts:
-  gradual loss ramp; metric error (backup local-pref wrongly set to 300); link flap.
+- [x] **Phase 3** (18/18 tests pass as real root, 2026-11-19): `telemetry/probe.py`
+  (get_link_packet_loss), `faults/inject.py` (loss ramp, metric error lp 300, link flap).
 - [ ] **Phase 4:** non-AI closed loop: threshold → rule-checker → atomic apply →
   post-check → rollback.
 - [ ] **Phase 5:** agent zero-shot & ReAct (test with mock tools first), Groq
