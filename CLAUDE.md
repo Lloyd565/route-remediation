@@ -53,7 +53,7 @@ verification the config is rolled back.
   `PYTHONNOUSERSITE=1`: otherwise pip treats packages in ~/.local as satisfied,
   and root (which doesn't see ~/.local) fails with ModuleNotFoundError.
 
-## Implementation notes / gotchas (learned in Phase 1)
+## Implementation notes / gotchas (Phase 1–2)
 - One FRR instance per router via `-N <name>` (pathspace): sockets/pids in
   `/var/run/frr/<name>/`, config in `/tmp/frr/<name>/` (`gateway.vtysh.CONF_DIR`).
   vtysh must always use `--config_dir /tmp/frr -N <name>`. Daemons are started with
@@ -68,6 +68,23 @@ verification the config is rolled back.
   proceeds with an EMPTY target and deletes the whole running config.
   `restore_config` validates first; snapshots strip the "Building configuration" banner.
 - `router bgp` without ASN enters the default instance (used by apply_local_pref).
+- Shared FRR start/stop lives in `topo/frr.py`; topologies only describe nodes/configs.
+- 6-router addressing (`topo/six_router.py`): link a-b on S.0/24 → rN = S.N, host = S.10;
+  loopback rN = 10.255.0.N; interface names `<self>-<peer>` (e.g. `r1-r4`).
+  h1 gw 10.0.1.3 (r3), h2 gw 10.0.2.6 (r6). `--print-config` dumps configs without root.
+- OSPF on veth: `ip ospf network point-to-point` (avoids ~40s DR wait). Full topology
+  converges in ~13s.
+- `apply_local_pref` contract: it INSERTS `permit 5` into the neighbor's existing inbound
+  route-map (baseline ISP-A-IN/ISP-B-IN use seq 100), or creates `RR-LP-IN-<nbr>`
+  (+ catch-all permit 1000) if there is none. Baseline maps must not use seq ≤ 5.
+- FRR 8.1: neighbor JSON is `show bgp neighbors <ip> json`
+  (`show bgp ipv4 unicast neighbors ...` does not exist); route-map name at
+  `[ip].addressFamilyInfo.ipv4Unicast.routeMapForIncomingAdvertisements`.
+- Rollback latency: apply converges in <1s (explicit `clear ... soft in`), but
+  `restore_config` relies on FRR's route-map timer (~5–6s back to primary). Relevant
+  for Phase 4 MTTR; add a soft-in clear after restore if it matters.
+- Isolation leak: ospfd writes `/var/run/frr/ospfd-gr.json` (path ignores `-N`), shared
+  by all ospfd instances. Harmless while OSPF graceful-restart is NOT configured.
 - Dev-only: Claude can iterate without sudo using a user-namespace sandbox
   (`unshare -Urnm`, tmpfs over /var/run/frr,/etc/frr,/var/tmp,/tmp, bind-mounted
   passwd/group mapping frr→uid 0). Final proof must still be a real `sudo` run.
@@ -77,7 +94,8 @@ verification the config is rolled back.
 - [x] **Phase 1** (7/7 tests pass as real root, 2026-10-29): 2-router testbed `h1–R1(65001)–R2(65002)–h2`, eBGP;
   `gateway/vtysh.py` (vtysh, get_best_path, snapshot/restore_config,
   apply_local_pref); `tests/test_phase1.py`.
-- [ ] **Phase 2:** 6-router topology above (OSPF + iBGP + eBGP, lp 200/100).
+- [x] **Phase 2** (13/13 tests incl. Phase 1 pass as real root, 2026-11-19):
+  `topo/six_router.py`, `topo/frr.py`, `tests/test_phase2.py`.
 - [ ] **Phase 3:** telemetry (fping per link, `tc -s qdisc`) + 3 fault scripts:
   gradual loss ramp; metric error (backup local-pref wrongly set to 300); link flap.
 - [ ] **Phase 4:** non-AI closed loop: threshold → rule-checker → atomic apply →
