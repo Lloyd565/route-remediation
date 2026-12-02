@@ -201,3 +201,83 @@ def test_run_stops():
     t0 = time.monotonic()
     lp.run(stop)
     assert time.monotonic() - t0 < 2.5
+
+
+# --- end-to-end: real loop vs. the three Phase 3 faults (root) -------------------
+
+import contextlib  # noqa: E402
+import threading  # noqa: E402
+
+from conftest import wait_for  # noqa: E402
+from faults import inject  # noqa: E402
+from gateway.vtysh import vtysh  # noqa: E402
+
+
+def reset_remediation():
+    """Drop the seq 5 slot on r2. An earlier remediation leaves lp 100 there, which
+    would mask (pre-fix) a metric error, so each fault test starts from baseline."""
+    with contextlib.suppress(Exception):  # absent when nothing was remediated yet
+        vtysh("r2", "configure terminal", "no route-map ISP-B-IN permit 5", "end")
+    vtysh("r2", "clear bgp ipv4 unicast * soft in")
+    wait_for(lambda: nh() == PRI, timeout=15, what="baseline primary path")
+
+
+@contextlib.contextmanager
+def running_loop(net):
+    reset_remediation()
+    lp = ThresholdLoop(net, Remediator(net))
+    stop = threading.Event()
+    t = threading.Thread(target=lp.run, args=(stop,), daemon=True)
+    t.start()
+    try:
+        yield lp
+    finally:
+        stop.set()
+        t.join(10)
+        for e in lp.events:
+            print(f"    {e['event']:<12} {e['state']:<9} {e.get('reason', '')} {e.get('signals', '')}")
+
+
+def mttr(lp):
+    """Seconds from first 'detected' to the 'applied' that closed it."""
+    det = next(e["t"] for e in lp.events if e["event"] == "detected")
+    app = next(e["t_verified"] for e in lp.events if e["event"] == "applied" and e["t"] >= det)
+    return app - det
+
+
+def test_net_loss_ramp_failover_and_revert(six_net):
+    stop_ramp = threading.Event()
+    with running_loop(six_net) as lp:
+        ramp = threading.Thread(target=inject.loss_ramp, args=(six_net,),
+                                kwargs={"hold_s": 6, "stop": stop_ramp}, daemon=True)
+        ramp.start()
+        try:
+            wait_for(lambda: lp.state == "DEGRADED" and nh() == BAK, timeout=60, what="failover")
+            print(f"  detect->verified failover: {mttr(lp):.1f}s")
+        finally:
+            stop_ramp.set()
+            ramp.join(10)
+            inject.clear_loss(six_net, "r1-r4")
+        wait_for(lambda: lp.state == "NORMAL" and nh() == PRI, timeout=60, what="revert")
+
+
+def test_net_metric_error_fixed(six_net):
+    with running_loop(six_net) as lp:
+        try:
+            inject.metric_error(six_net)
+            wait_for(lambda: any(e["event"] == "applied" and e["proposal_reason"] == "misconfig"
+                                 for e in lp.events) and nh() == PRI, timeout=40, what="misconfig fix")
+            print(f"  detect->verified fix: {mttr(lp):.1f}s")
+            # Fixed by overriding, not by touching the operator's faulty entry.
+            assert "set local-preference 300" in vtysh("r2", "show running-config")
+        finally:
+            inject.clear_metric_error(six_net)
+
+
+def test_net_link_flap_no_oscillation(six_net):
+    with running_loop(six_net) as lp:
+        inject.link_flap(six_net, count=3)  # blocking, ~39s
+        wait_for(lambda: lp.state == "NORMAL" and nh() == PRI, timeout=60, what="end on primary")
+        applied = sum(e["event"] == "applied" for e in lp.events)
+        print(f"  applied changes: {applied}")
+        assert applied <= 2
