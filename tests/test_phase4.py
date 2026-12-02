@@ -103,3 +103,101 @@ def test_net_forced_rollback(six_net, monkeypatch):
     assert res["status"] == "rolled_back"
     assert snapshot_config("r2") == before
     assert nh() == "10.255.0.1"
+
+
+# --- threshold loop (no root: injected observe + fake remediator) ---------------
+
+from baselines.threshold import ThresholdLoop  # noqa: E402
+
+PRI, BAK = "10.255.0.1", "10.255.0.2"
+
+
+def sig(loss=0.0, up=True, nh=PRI):
+    return {"loss_pct": loss, "link_up": up, "next_hop": nh}
+
+
+class FakeRemediator:
+    def __init__(self, *statuses):
+        self.statuses, self.proposals = list(statuses), []
+
+    def execute(self, p):
+        self.proposals.append(p)
+        return {"status": self.statuses.pop(0) if self.statuses else "applied", "reason": "fake",
+                "t_apply": None, "t_verified": None}
+
+
+def loop(*statuses):
+    return ThresholdLoop(None, FakeRemediator(*statuses), observe=lambda: sig())
+
+
+def test_decide_degrade_needs_n():
+    lp = loop()
+    assert lp.decide(sig(loss=20)) is None
+    p = lp.decide(sig(loss=20))
+    assert (p["router"], p["prefix"], p["local_pref"], p["reason"]) == ("r2", H2_LAN, 250, "degraded")
+
+
+def test_decide_link_down_degrades():
+    lp = loop()
+    assert lp.decide(sig(loss=100, up=False, nh=BAK)) is None
+    assert lp.decide(sig(loss=100, up=False, nh=BAK))["local_pref"] == 250
+
+
+def test_decide_deadband_resets():
+    lp = loop()
+    assert [lp.decide(sig(loss=x)) for x in (20, 5, 20)] == [None, None, None]
+
+
+def test_decide_recover_needs_m():
+    lp = loop()
+    lp.state = "DEGRADED"
+    assert [lp.decide(sig(nh=BAK)) for _ in range(2)] == [None, None]
+    p = lp.decide(sig(nh=BAK))
+    assert (p["local_pref"], p["reason"]) == (100, "recovered")
+
+
+@pytest.mark.parametrize("bad_nh", [BAK, None])  # None: no best path mid-convergence
+def test_decide_misconfig(bad_nh):
+    lp = loop()
+    assert [lp.decide(sig(nh=bad_nh)) for _ in range(2)] == [None, None]
+    p = lp.decide(sig(nh=bad_nh))
+    assert (p["local_pref"], p["reason"]) == (100, "misconfig")
+
+
+def test_decide_healthy_primary_is_quiet():
+    lp = loop()
+    assert all(lp.decide(sig()) is None for _ in range(5))
+
+
+def test_step_transitions_only_when_applied():
+    lp = ThresholdLoop(None, FakeRemediator("rolled_back", "error", "applied"),
+                       observe=lambda: sig(loss=50))
+    lp.step()                      # 1st bad cycle: no proposal yet
+    lp.step()                      # proposal -> rolled_back
+    assert lp.state == "NORMAL"
+    lp.step()                      # still violated -> re-proposed -> error
+    assert lp.state == "NORMAL"
+    lp.step()                      # -> applied
+    assert lp.state == "DEGRADED"
+    assert [e["event"] for e in lp.events if e["event"] != "proposed"] == \
+        ["detected", "rolled_back", "error", "applied"]
+
+
+def test_step_probe_error():
+    def boom():
+        raise RuntimeError("unexpected fping output")
+    lp = ThresholdLoop(None, FakeRemediator(), observe=boom)
+    lp.step()
+    assert lp.events[-1]["event"] == "probe_error" and lp.state == "NORMAL"
+
+
+def test_run_stops():
+    import threading
+    import time
+    lp = loop()
+    lp.period_s = 2.0
+    stop = threading.Event()
+    threading.Timer(0.1, stop.set).start()
+    t0 = time.monotonic()
+    lp.run(stop)
+    assert time.monotonic() - t0 < 2.5
