@@ -96,6 +96,16 @@ verification the config is rolled back.
   alone cannot catch it (needs a path/intent check).
 - Link flap: failover to backup ~0.2s after down (fast-external-failover), primary
   back ~2s after link up (no connect-retry tuning needed).
+- Phase 4 loop has ONE knob: seq 5 of r2's ISP-B-IN for 10.0.2.0/24. lp 250 = failover,
+  lp 100 = revert AND metric-error fix (seq 5 matches before the faulty seq 100). Revert never
+  deletes seq 5, so an lp 100 entry stays (inert). It also masks a later metric error:
+  experiments must reset r2 to baseline per run (`reset_remediation` in tests/test_phase4.py).
+- `N_MISCONFIG=3` (not 2): after link-up BGP takes ~2s back to primary; 2 cycles would
+  read that as a misconfig on every flap. Measured detect→verified: loss ramp 2.2s
+  (triggers at ~19% loss), metric error 2.2s; flap = 2 applied changes total, the rule
+  "target link unhealthy" correctly blocked a revert mid-flap. Apply→verified ~1.1s.
+- Proposals are refused (not coerced) unless `local_pref` is exactly `int`: LLM JSON may
+  carry "250"/250.0/true.
 - Shared test helpers/fixture (`wait_for`, `six_net`, PRIMARY) live in `tests/conftest.py`.
 - Dev-only: Claude can iterate without sudo using a user-namespace sandbox
   (`unshare -Urnm`, tmpfs over /var/run/frr,/etc/frr,/var/tmp,/tmp, bind-mounted
@@ -110,8 +120,9 @@ verification the config is rolled back.
   `topo/six_router.py`, `topo/frr.py`, `tests/test_phase2.py`.
 - [x] **Phase 3** (18/18 tests pass as real root, 2026-11-19): `telemetry/probe.py`
   (get_link_packet_loss), `faults/inject.py` (loss ramp, metric error lp 300, link flap).
-- [ ] **Phase 4:** non-AI closed loop: threshold → rule-checker → atomic apply →
-  post-check → rollback.
+- [x] **Phase 4** (45/45 tests incl. Phase 1–3 pass as real root, 2026-12-03):
+  `gateway/remediate.py` (shared `Remediator`: rule_check/execute), `baselines/threshold.py`
+  (`ThresholdLoop`), `tests/test_phase4.py`.
 - [ ] **Phase 5:** agent zero-shot & ReAct (test with mock tools first), Groq
   client + 2-D rate limiter.
 - [ ] **Phase 6:** local SLM baseline.
