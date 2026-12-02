@@ -262,3 +262,119 @@ def test_tool_backend_exception_is_error():
     tb = Toolbox(None, RecRemediator(), probe=boom, best_path=boom)
     assert "error" in call(tb, "query_bgp_routes", router_id="r3")
     assert "error" in call(tb, "get_link_packet_loss", interface_id="r1-r4")
+
+
+# --- Agent episodes (scripted LLM) ----------------------------------------------------
+
+from agent.agent import SYSTEM_PROMPT, Agent  # noqa: E402
+
+ANOM = {"kind": "degraded", "signals": {"loss_pct": 20.0, "link_up": True, "next_hop": "10.255.0.1"},
+        "state": "NORMAL"}
+
+
+def tc(name, i=0, **args):
+    return {"id": f"call{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+def say(*calls, content=None):
+    m = {"role": "assistant", "content": content}
+    if calls:
+        m["tool_calls"] = list(calls)
+    return m
+
+
+APPLY = dict(router_id="r2", prefix=H2_LAN, preference_val=300)
+
+
+class ScriptedLLM:
+    def __init__(self, *replies):
+        self.replies, self.seen = list(replies), []
+
+    def chat(self, messages, tools, tool_choice="auto"):
+        self.seen.append({"messages": [dict(m) for m in messages], "tools": tools,
+                          "tool_choice": tool_choice})
+        r = self.replies.pop(0) if len(self.replies) > 1 else self.replies[0]
+        if isinstance(r, Exception):
+            raise r
+        return r, {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15}
+
+
+class SeqRemediator(RecRemediator):
+    def __init__(self, *statuses):
+        super().__init__()
+        self.statuses = list(statuses)
+
+    def execute(self, p):
+        self.status = self.statuses.pop(0)
+        return super().execute(p)
+
+
+def test_zeroshot_one_request():
+    llm_ = ScriptedLLM(say(tc("apply_local_preference", **APPLY)))
+    r = Agent(llm_, box(), mode="zeroshot").handle(ANOM)
+    assert r["requests"] == 1 and r["last_status"] == "applied"
+    assert r["applied"] == {"router": "r2", "prefix": H2_LAN, "local_pref": 300, "reason": "agent"}
+    assert llm_.seen[0]["tool_choice"] == "required" and llm_.seen[0]["tools"] == APPLY_ONLY
+    # Context was gathered by code, not by the model: r3's best path is in the prompt.
+    assert "10.255.0.1" in llm_.seen[0]["messages"][1]["content"]
+
+
+def test_zeroshot_text_reply_is_no_action():
+    r = Agent(ScriptedLLM(say(content="I think...")), box(), mode="zeroshot").handle(ANOM)
+    assert (r["requests"], r["last_status"], r["applied"]) == (1, "no_action", None)
+
+
+def test_zeroshot_rejected_is_not_retried():
+    llm_ = ScriptedLLM(say(tc("apply_local_preference", **APPLY)))
+    r = Agent(llm_, box(SeqRemediator("rejected")), mode="zeroshot").handle(ANOM)
+    assert (r["requests"], r["last_status"], r["applied"]) == (1, "rejected", None)
+
+
+def test_react_query_loss_apply():
+    llm_ = ScriptedLLM(say(tc("query_bgp_routes", router_id="r3")),
+                       say(tc("get_link_packet_loss", interface_id="r1-r4")),
+                       say(tc("apply_local_preference", **APPLY)))
+    r = Agent(llm_, box(), mode="react").handle(ANOM)
+    assert (r["requests"], r["steps"], r["last_status"]) == (3, 3, "applied")
+    assert (r["prompt_tokens"], r["completion_tokens"]) == (30, 15)
+    assert llm_.seen[0]["tools"] == TOOLS and llm_.seen[0]["tool_choice"] == "auto"
+
+
+def test_react_retry_after_reject():
+    llm_ = ScriptedLLM(say(tc("apply_local_preference", **APPLY)),
+                       say(tc("apply_local_preference", **APPLY)))
+    r = Agent(llm_, box(SeqRemediator("rejected", "applied")), mode="react").handle(ANOM)
+    assert r["last_status"] == "applied" and r["requests"] == 2
+    # The model saw why the first try failed.
+    tool_msgs = [m for m in llm_.seen[1]["messages"] if m["role"] == "tool"]
+    assert json.loads(tool_msgs[-1]["content"])["status"] == "rejected"
+
+
+def test_react_max_steps():
+    llm_ = ScriptedLLM(say(tc("query_bgp_routes", router_id="r3")))
+    r = Agent(llm_, box(), mode="react", max_steps=5).handle(ANOM)
+    assert (r["requests"], r["last_status"], r["applied"]) == (5, "no_action", None)
+
+
+def test_react_text_reply_ends():
+    r = Agent(ScriptedLLM(say(content="nothing to do")), box(), mode="react").handle(ANOM)
+    assert (r["requests"], r["last_status"]) == (1, "no_action")
+
+
+def test_llm_error():
+    r = Agent(ScriptedLLM(LLMError("gave up")), box(), mode="react").handle(ANOM)
+    assert r["last_status"] == "llm_error" and r["requests"] == 0
+
+
+def test_parallel_calls_all_answered():
+    llm_ = ScriptedLLM(say(tc("apply_local_preference", 0, **APPLY), tc("apply_local_preference", 1, **APPLY)))
+    rem = RecRemediator()
+    r = Agent(llm_, box(rem), mode="react").handle(ANOM)
+    tool_msgs = [m for m in r["transcript"] if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in tool_msgs] == ["call0", "call1"]
+    assert json.loads(tool_msgs[1]["content"]) == {"error": "episode finished"}
+    assert len(rem.proposals) == 1
+
+
+def test_prompt_does_not_leak_baseline():
+    assert "250" not in SYSTEM_PROMPT and "10.0.2.0/24" in SYSTEM_PROMPT
