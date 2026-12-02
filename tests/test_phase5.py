@@ -441,3 +441,104 @@ def test_agentloop_logs_agent_event():
             "last_status"} <= set(ev) and "transcript" not in ev
     assert lp.episodes[-1]["transcript"]
     assert [e["event"] for e in lp.events] == ["detected", "agent", "applied"]
+
+
+# --- live Groq (skipped without a key) -------------------------------------------------
+
+import contextlib  # noqa: E402
+import threading  # noqa: E402
+
+from dotenv import load_dotenv  # noqa: E402
+
+load_dotenv()
+live = pytest.mark.skipif(not os.environ.get("GROQ_API_KEY"), reason="GROQ_API_KEY not set (.env)")
+
+FAKE_LOSS = {"r1-r4": dict(LOSS, interface="r1-r4", loss_pct=20.0),
+             "r2-r5": dict(LOSS, interface="r2-r5", loss_pct=0.0, qdisc_dropped=0)}
+
+
+class CheckingRemediator(Remediator):
+    """Real rule_check, fake apply: shows what the live model would have done."""
+
+    def __init__(self):
+        super().__init__(None, probe=lambda net, i: FAKE_LOSS[i])
+        self.checked = []
+
+    def execute(self, p):
+        ok, why = self.rule_check(p)
+        self.checked.append((p, ok, why))
+        return {"status": "applied" if ok else "rejected", "reason": why,
+                "t_apply": None, "t_verified": None}
+
+
+def report(r):
+    print(f"\n  mode={r['mode']} status={r['last_status']} applied={r['applied']} "
+          f"requests={r['requests']} tokens={r['prompt_tokens']}+{r['completion_tokens']} "
+          f"latency={r['latency_s']}s")
+
+
+@live
+@pytest.mark.parametrize("mode", ["zeroshot", "react"])
+def test_live_fake_net(mode):
+    rem = CheckingRemediator()
+    tb = Toolbox(None, rem, probe=lambda net, i: dict(FAKE_LOSS[i]), best_path=lambda r, p: BEST)
+    r = Agent(LLMClient(), tb, mode=mode).handle(ANOM)
+    report(r)
+    for p, ok, why in rem.checked:
+        print(f"  proposal {p} -> {ok} {why}")
+    assert r["last_status"] == "applied" and any(ok for _, ok, _ in rem.checked)
+    # The intent for "primary degraded" is egress via r2.
+    from gateway.remediate import expected_exit
+    assert expected_exit(r["applied"]) == "r2"
+
+
+# --- root + live Groq: real network, real faults ----------------------------------------
+
+def reset_edges():
+    """The agent may touch r1 or r2: clear both remediation slots (seq 5)."""
+    from conftest import wait_for
+    from gateway.vtysh import vtysh
+    for r, rm in (("r1", "ISP-A-IN"), ("r2", "ISP-B-IN")):
+        with contextlib.suppress(Exception):
+            vtysh(r, "configure terminal", f"no route-map {rm} permit 5", "end")
+        vtysh(r, "clear bgp ipv4 unicast * soft in")
+    wait_for(lambda: (get_best_path("r3", H2_LAN) or {}).get("next_hop") == "10.255.0.1",
+             timeout=15, what="baseline primary path")
+
+
+@live
+@pytest.mark.parametrize("mode", ["react", "zeroshot"])
+def test_net_live_agent_loss_ramp(six_net, mode):
+    from conftest import wait_for
+    from faults import inject
+    reset_edges()
+    rem = Remediator(six_net)
+    lp = AgentLoop(six_net, rem, Agent(LLMClient(), Toolbox(six_net, rem), mode=mode))
+    stop, stop_ramp = threading.Event(), threading.Event()
+    t = threading.Thread(target=lp.run, args=(stop,), daemon=True)
+    t.start()
+    ramp = threading.Thread(target=inject.loss_ramp, args=(six_net,),
+                            kwargs={"hold_s": 6, "stop": stop_ramp}, daemon=True)
+    ramp.start()
+
+    def nh_():
+        return (get_best_path("r3", H2_LAN) or {}).get("next_hop")
+    try:
+        wait_for(lambda: lp.state == "DEGRADED" and nh_() == "10.255.0.2", timeout=120, what="failover")
+        stop_ramp.set()
+        ramp.join(10)
+        inject.clear_loss(six_net, "r1-r4")
+        wait_for(lambda: lp.state == "NORMAL" and nh_() == "10.255.0.1", timeout=120, what="revert")
+    finally:
+        stop_ramp.set()
+        inject.clear_loss(six_net, "r1-r4")
+        stop.set()
+        t.join(30)
+        for e in lp.events:
+            print(f"    {e['event']:<10} {e['state']:<9} "
+                  f"{ {k: e[k] for k in ('last_status', 'requests', 'latency_s', 'applied') if k in e} }")
+        reset_edges()
+    reqs = sum(ep["requests"] for ep in lp.episodes)
+    toks = sum(ep["prompt_tokens"] + ep["completion_tokens"] for ep in lp.episodes)
+    print(f"  {mode}: episodes={len(lp.episodes)} requests={reqs} tokens={toks}")
+    assert reqs <= 15
