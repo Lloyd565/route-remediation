@@ -120,7 +120,7 @@ verification the config is rolled back.
   `topo/six_router.py`, `topo/frr.py`, `tests/test_phase2.py`.
 - [x] **Phase 3** (18/18 tests pass as real root, 2026-11-19): `telemetry/probe.py`
   (get_link_packet_loss), `faults/inject.py` (loss ramp, metric error lp 300, link flap).
-- [x] **Phase 4** (45/45 tests incl. Phase 1–3 pass as real root, 2026-12-03):
+- [x] **Phase 4** (51/51 tests incl. Phase 1–3 pass as real root, 2026-12-03):
   `gateway/remediate.py` (shared `Remediator`: rule_check/execute), `baselines/threshold.py`
   (`ThresholdLoop`), `tests/test_phase4.py`.
 - [ ] **Phase 5:** agent zero-shot & ReAct (test with mock tools first), Groq

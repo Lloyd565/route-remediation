@@ -77,7 +77,11 @@ class ThresholdLoop:
             self._open = True
             self._log("detected", signals=s, reason=p["reason"])
         self._log("proposed", proposal=p)
-        res = self.remediator.execute(p)
+        try:
+            res = self.remediator.execute(p)
+        except Exception as e:  # execute promises not to raise; a bug must not kill the loop
+            res = {"status": "error", "reason": f"execute raised: {e}"[-300:],
+                   "t_apply": None, "t_verified": None}
         self._log(res["status"], reason=res["reason"], proposal_reason=p["reason"],
                   t_apply=res["t_apply"], t_verified=res["t_verified"])
         if res["status"] == "applied":

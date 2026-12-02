@@ -281,3 +281,72 @@ def test_net_link_flap_no_oscillation(six_net):
         applied = sum(e["event"] == "applied" for e in lp.events)
         print(f"  applied changes: {applied}")
         assert applied <= 2
+
+
+# --- review fixes: execute never raises, never leaves an unverified change ---------
+
+from gateway.vtysh import VtyshError  # noqa: E402
+
+
+def boom(*a, **k):
+    raise RuntimeError("unexpected fping output")
+
+
+@pytest.fixture
+def fake_frr(monkeypatch):
+    """Stub every FRR touch point of execute; record restore calls."""
+    calls = {"restore": 0}
+    monkeypatch.setattr(remediate, "link_ends", lambda net, intf: (None, "10.2.25.5"))
+    monkeypatch.setattr(remediate, "snapshot_config", lambda r: "SNAP")
+    monkeypatch.setattr(remediate, "apply_local_pref", lambda *a: None)
+    monkeypatch.setattr(remediate, "vtysh", lambda *a, **k: "")
+
+    def restore(r, snap):
+        assert snap == "SNAP"
+        calls["restore"] += 1
+    monkeypatch.setattr(remediate, "restore_config", restore)
+    return calls
+
+
+def test_execute_probe_error_fails_closed():
+    res = Remediator(None, probe=boom).execute(P)
+    assert res["status"] == "rejected" and res["reason"].startswith("rule_check error")
+
+
+def test_execute_verify_exception_rolls_back(fake_frr, monkeypatch):
+    monkeypatch.setattr(remediate, "get_best_path", boom)  # e.g. empty JSON mid-reload
+    res = Remediator(None, probe=ok_probe, verify_timeout=0.3).execute(P)
+    assert res["status"] == "rolled_back" and fake_frr["restore"] == 1
+
+
+def test_execute_apply_exception_rolls_back(fake_frr, monkeypatch):
+    monkeypatch.setattr(remediate, "apply_local_pref", boom)
+    res = Remediator(None, probe=ok_probe).execute(P)
+    assert res["status"] == "rolled_back" and fake_frr["restore"] == 1
+
+
+def test_execute_restore_failure_is_distinct(fake_frr, monkeypatch):
+    monkeypatch.setattr(remediate, "get_best_path", lambda *a: None)
+    monkeypatch.setattr(remediate, "restore_config", boom)
+    res = Remediator(None, probe=ok_probe, verify_timeout=0.3).execute(P)
+    assert res["status"] == "rollback_failed"
+
+
+def test_execute_soft_clear_failure_still_rolled_back(fake_frr, monkeypatch):
+    monkeypatch.setattr(remediate, "get_best_path", lambda *a: None)
+
+    def vt(*a, **k):
+        raise VtyshError("clear failed")
+    monkeypatch.setattr(remediate, "vtysh", vt)
+    res = Remediator(None, probe=ok_probe, verify_timeout=0.3).execute(P)
+    assert res["status"] == "rolled_back" and fake_frr["restore"] == 1
+
+
+def test_step_survives_execute_exception():
+    class Exploding:
+        def execute(self, p):
+            raise RuntimeError("bug")
+    lp = ThresholdLoop(None, Exploding(), observe=lambda: sig(loss=50))
+    lp.step()
+    lp.step()
+    assert lp.events[-1]["event"] == "error" and lp.state == "NORMAL"

@@ -8,9 +8,10 @@ Proposal: {"router": str, "prefix": str, "local_pref": int, "reason": str}. It m
 the agent tool apply_local_preference(router_id, prefix, preference_val); the eBGP
 neighbor is derived from the router (each edge router has exactly one WAN peer).
 """
+import contextlib
 import time
 
-from gateway.vtysh import (VtyshError, apply_local_pref, get_best_path, restore_config,
+from gateway.vtysh import (apply_local_pref, get_best_path, restore_config,
                            snapshot_config, vtysh)
 from telemetry.probe import get_link_packet_loss, link_ends
 from topo.six_router import WAN_POLICY
@@ -74,36 +75,62 @@ class Remediator:
         return True, "ok"
 
     def execute(self, p):
-        """Run one proposal through the whole pipeline. Never raises on network/FRR
-        failure: the caller (a loop) must keep running and log the status."""
+        """Run one proposal through the whole pipeline. Never raises: the caller is a
+        loop that must keep running, so every failure becomes a status:
+          rejected        rule_check said no, or could not prove the target link healthy
+          error           failed before anything was applied (nothing changed)
+          applied         applied and verified
+          rolled_back     apply or verify failed, snapshot restored
+          rollback_failed restore itself failed: config on `router` may be dirty
+        """
         res = {"status": "rejected", "reason": "", "t_apply": None, "t_verified": None}
-        ok, res["reason"] = self.rule_check(p)
+        try:
+            ok, res["reason"] = self.rule_check(p)
+        except Exception as e:  # probe failed: link health unproven -> fail closed
+            res["reason"] = f"rule_check error: {e}"[-300:]
+            return res
         if not ok:
             return res
         router = p["router"]
-        nbr = link_ends(self.net, wan_intf(router))[1]
         want = loopback(expected_exit(p))
         try:
+            nbr = link_ends(self.net, wan_intf(router))[1]
             snap = snapshot_config(router)
-            res["t_apply"] = time.time()
+        except Exception as e:
+            res.update(status="error", reason=f"pre-apply: {e}"[-300:])
+            return res
+        res["t_apply"] = time.time()
+        # From here on the router may have changed: ANY failure must restore `snap`,
+        # never leave an unverified change live.
+        try:
             apply_local_pref(router, nbr, p["prefix"], p["local_pref"])
             if self._wait_nh(want):
                 res.update(status="applied", reason="verified", t_verified=time.time())
                 self._last_applied = self.clock()
                 return res
+            why = f"verify failed: next hop != {want}"
+        except Exception as e:
+            why = f"apply error: {e}"
+        try:
             restore_config(router, snap)
-            # restore_config alone waits on FRR's route-map timer (~5-6s back to the
-            # old path); re-running inbound policy now keeps rollback MTTR short.
+        except Exception as e:
+            res.update(status="rollback_failed", reason=f"{why}; restore: {e}"[-300:])
+            return res
+        # restore_config alone waits on FRR's route-map timer (~5-6s back to the old
+        # path); re-running inbound policy now keeps rollback MTTR short. Best effort:
+        # the restore already succeeded and the timer converges anyway.
+        with contextlib.suppress(Exception):
             vtysh(router, f"clear bgp ipv4 unicast {nbr} soft in")
-            res.update(status="rolled_back", reason=f"verify failed: next hop != {want}")
-        except VtyshError as e:
-            res.update(status="error", reason=str(e)[-300:])
+        res.update(status="rolled_back", reason=why[-300:])
         return res
 
     def _wait_nh(self, want):
         t0 = time.monotonic()
         while time.monotonic() - t0 < self.verify_timeout:
-            if (get_best_path("r3", H2_LAN) or {}).get("next_hop") == want:
-                return True
+            try:
+                if (get_best_path("r3", H2_LAN) or {}).get("next_hop") == want:
+                    return True
+            except Exception:  # e.g. empty JSON mid-convergence: just "not yet"
+                pass
             time.sleep(0.2)
         return False
