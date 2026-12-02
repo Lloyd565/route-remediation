@@ -133,7 +133,7 @@ verification the config is rolled back.
 - [x] **Phase 4** (51/51 tests incl. Phase 1–3 pass as real root, 2026-12-03):
   `gateway/remediate.py` (shared `Remediator`: rule_check/execute), `baselines/threshold.py`
   (`ThresholdLoop`), `tests/test_phase4.py`.
-- [~] **Phase 5** (offline: 90 passed + 4 live SKIPPED as real root, 2026-12-03; live Groq
+- [~] **Phase 5** (offline: 95 passed + 4 live SKIPPED as real root, 2026-12-03; live Groq
   tests PENDING a key in `.env`): `agent/llm.py` (LLMClient + RateLimiter), `agent/tools.py`
   (Toolbox), `agent/agent.py` (zero-shot/ReAct), `agent/loop.py` (AgentLoop), `tests/test_phase5.py`.
 - [ ] **Phase 6:** local SLM baseline.

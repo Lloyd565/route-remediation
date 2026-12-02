@@ -24,7 +24,13 @@ class AgentLoop(ThresholdLoop):
     def act(self, p, s):
         if self._next_call is not None and self.clock() < self._next_call:
             return []
-        ep = self.agent.handle({"kind": p["reason"], "signals": s, "state": self.state})
+        try:
+            ep = self.agent.handle({"kind": p["reason"], "signals": s, "state": self.state})
+        except Exception as e:  # an agent bug must not kill the loop thread
+            ep = {"mode": getattr(self.agent, "mode", None), "applied": None,
+                  "last_status": "error", "error": f"{type(e).__name__}: {e}"[:300], "steps": 0,
+                  "requests": 0, "prompt_tokens": 0, "completion_tokens": 0, "latency_s": 0.0,
+                  "transcript": []}
         self.episodes.append(ep)
         self._log("agent", **{k: v for k, v in ep.items() if k not in ("transcript", "applied")},
                   applied=ep["applied"])

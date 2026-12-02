@@ -542,3 +542,38 @@ def test_net_live_agent_loss_ramp(six_net, mode):
     toks = sum(ep["prompt_tokens"] + ep["completion_tokens"] for ep in lp.episodes)
     print(f"  {mode}: episodes={len(lp.episodes)} requests={reqs} tokens={toks}")
     assert reqs <= 15
+
+
+# --- review fixes -------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad", [NS(choices=[], usage=None),
+                                 NS(choices=[NS(message=NS(content="x", tool_calls=None))], usage=None)])
+def test_chat_malformed_response_is_llmerror(bad):
+    c, _ = client(FakeCreate(bad))
+    with pytest.raises(LLMError, match="malformed"):
+        c.chat([{"role": "user", "content": "hi"}], [], "auto")
+
+
+def test_chat_response_validation_error_is_llmerror():
+    err = openai.APIResponseValidationError(
+        httpx2.Response(200, request=httpx2.Request("POST", "http://x")), body=None)
+    c, _ = client(FakeCreate(err))
+    with pytest.raises(LLMError):
+        c.chat([{"role": "user", "content": "hi"}], [], "auto")
+
+
+def test_llm_error_reason_kept():
+    r = Agent(ScriptedLLM(LLMError("HTTP 401: invalid api key")), box(), mode="react").handle(ANOM)
+    assert r["last_status"] == "llm_error" and "401" in r["error"]
+
+
+def test_agentloop_survives_agent_exception():
+    class Exploding:
+        mode = "react"
+
+        def handle(self, anomaly):
+            raise RuntimeError("bug")
+    lp = agent_loop(Exploding(), [BAD, BAD])
+    lp.step(); lp.step()  # noqa: E702
+    ev = next(e for e in lp.events if e["event"] == "agent")
+    assert ev["last_status"] == "error" and "bug" in ev["error"] and lp.state == "NORMAL"

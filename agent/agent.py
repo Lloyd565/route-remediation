@@ -52,8 +52,10 @@ class Agent:
         for _ in range(1 if zs else self.max_steps):
             try:
                 msg, usage = self.llm.chat(msgs, tools, choice)
-            except LLMError:
-                out["last_status"] = "llm_error"
+            except LLMError as e:
+                # Keep the (already redacted) reason: 401 bad key, 400 tool_use_failed and
+                # "gave up after 429s" need different fixes.
+                out["last_status"], out["error"] = "llm_error", str(e)
                 break
             out["requests"] += 1
             out["prompt_tokens"] += usage["prompt_tokens"]

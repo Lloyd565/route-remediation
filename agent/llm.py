@@ -116,12 +116,20 @@ class LLMClient:
             except openai.APIConnectionError as e:  # includes APITimeoutError
                 self.limiter.settle(est, 0)
                 delay, last = self._backoff(attempt), type(e).__name__
+            except openai.APIError as e:  # e.g. APIResponseValidationError: not transient
+                raise LLMError(self._redact(f"{type(e).__name__}: {e.message}"[:300])) from None
             else:
-                u = r.usage
-                usage = {"prompt_tokens": u.prompt_tokens, "completion_tokens": u.completion_tokens,
-                         "total_tokens": u.total_tokens}
+                try:
+                    u = r.usage
+                    usage = {"prompt_tokens": u.prompt_tokens,
+                             "completion_tokens": u.completion_tokens,
+                             "total_tokens": u.total_tokens}
+                    msg = self._normalize(r.choices[0].message)
+                except (AttributeError, IndexError, TypeError) as e:
+                    # A 200 with no usage/choices must surface as LLMError, not kill the loop.
+                    raise LLMError(f"malformed response: {type(e).__name__}") from None
                 self.limiter.settle(est, usage["total_tokens"])
-                return self._normalize(r.choices[0].message), usage
+                return msg, usage
             if attempt < self.max_retries:
                 self.sleep(delay)
         raise LLMError(f"gave up after {self.max_retries} retries: {last}")
