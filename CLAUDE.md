@@ -106,6 +106,16 @@ verification the config is rolled back.
   "target link unhealthy" correctly blocked a revert mid-flap. Apply→verified ~1.1s.
 - Proposals are refused (not coerced) unless `local_pref` is exactly `int`: LLM JSON may
   carry "250"/250.0/true.
+- openai SDK 3.x depends on `httpx2` (not `httpx`): build test errors with `httpx2.Response`.
+  The SDK client runs with `max_retries=0`: our LLMClient owns retries so the limiter
+  and per-episode request counts stay accurate.
+- Agent prompt gives facts and rules, NOT the baseline's lp values (250/100).
+  `Toolbox.call` never raises; apply goes through `Remediator.execute`.
+  `Remediator.last_result` carries t_apply/t_verified for the agent's MTTR events.
+- Loop state after an applied change follows `expected_exit(proposal)`, not the reason label.
+  AgentLoop won't re-ask the LLM for 30s after an episode that changed nothing (quota).
+- Agent may change r1 OR r2: per-run reset must clear seq 5 on both
+  (`reset_edges` in tests/test_phase5.py).
 - Shared test helpers/fixture (`wait_for`, `six_net`, PRIMARY) live in `tests/conftest.py`.
 - Dev-only: Claude can iterate without sudo using a user-namespace sandbox
   (`unshare -Urnm`, tmpfs over /var/run/frr,/etc/frr,/var/tmp,/tmp, bind-mounted
@@ -123,8 +133,9 @@ verification the config is rolled back.
 - [x] **Phase 4** (51/51 tests incl. Phase 1–3 pass as real root, 2026-12-03):
   `gateway/remediate.py` (shared `Remediator`: rule_check/execute), `baselines/threshold.py`
   (`ThresholdLoop`), `tests/test_phase4.py`.
-- [ ] **Phase 5:** agent zero-shot & ReAct (test with mock tools first), Groq
-  client + 2-D rate limiter.
+- [~] **Phase 5** (offline: 90 passed + 4 live SKIPPED as real root, 2026-12-03; live Groq
+  tests PENDING a key in `.env`): `agent/llm.py` (LLMClient + RateLimiter), `agent/tools.py`
+  (Toolbox), `agent/agent.py` (zero-shot/ReAct), `agent/loop.py` (AgentLoop), `tests/test_phase5.py`.
 - [ ] **Phase 6:** local SLM baseline.
 - [ ] **Phase 7:** experiment runner + JSONL logs.
 - [ ] **Phase 8:** analysis.
