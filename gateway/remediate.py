@@ -53,6 +53,7 @@ class Remediator:
         self.net, self.probe, self.clock = net, probe, clock
         self.verify_timeout = verify_timeout
         self._last_applied = None
+        self.last_result = None
 
     def rule_check(self, p):
         """(ok, reason). Order matters: cheap static checks before probing a link."""
@@ -75,6 +76,12 @@ class Remediator:
         return True, "ok"
 
     def execute(self, p):
+        # Kept for callers that only see a summary (the agent's tool returns
+        # status/reason to the model; AgentLoop still needs the timestamps for MTTR).
+        self.last_result = self._execute(p)
+        return self.last_result
+
+    def _execute(self, p):
         """Run one proposal through the whole pipeline. Never raises: the caller is a
         loop that must keep running, so every failure becomes a status:
           rejected        rule_check said no, or could not prove the target link healthy

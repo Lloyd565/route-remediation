@@ -378,3 +378,66 @@ def test_parallel_calls_all_answered():
 
 def test_prompt_does_not_leak_baseline():
     assert "250" not in SYSTEM_PROMPT and "10.0.2.0/24" in SYSTEM_PROMPT
+
+
+# --- AgentLoop (fake agent, fake observe/clock) ----------------------------------------
+
+from agent.loop import AGENT_RETRY_S, AgentLoop  # noqa: E402
+
+
+class FakeAgent:
+    def __init__(self, *applied):
+        self.applied, self.calls = list(applied), []
+        self.mode = "react"
+
+    def handle(self, anomaly):
+        self.calls.append(anomaly)
+        a = self.applied.pop(0)
+        return {"mode": "react", "applied": a, "last_status": "applied" if a else "no_action",
+                "steps": 2, "requests": 2, "prompt_tokens": 100, "completion_tokens": 20,
+                "latency_s": 0.5, "transcript": [{"role": "system", "content": "x"}]}
+
+
+def agent_loop(agent, sigs, clock=lambda: 0.0):
+    it = iter(sigs)
+    return AgentLoop(None, RecRemediator(), agent, observe=lambda: next(it), clock=clock)
+
+
+BAD = {"loss_pct": 50.0, "link_up": True, "next_hop": "10.255.0.1"}
+GOOD_ON_BACKUP = {"loss_pct": 0.0, "link_up": True, "next_hop": "10.255.0.2"}
+
+
+def test_agentloop_state_from_exit():
+    fa = FakeAgent({"router": "r2", "prefix": H2_LAN, "local_pref": 400, "reason": "agent"},
+                   {"router": "r2", "prefix": H2_LAN, "local_pref": 50, "reason": "agent"})
+    lp = agent_loop(fa, [BAD, BAD] + [GOOD_ON_BACKUP] * 3)
+    lp.step(); lp.step()  # noqa: E702
+    assert lp.state == "DEGRADED"  # r2 lp 400 beats r1's 200: label "agent" says nothing
+    assert fa.calls[0]["kind"] == "degraded" and fa.calls[0]["signals"] == BAD
+    lp.step(); lp.step(); lp.step()  # noqa: E702
+    assert lp.state == "NORMAL" and fa.calls[1]["kind"] == "recovered"
+
+
+def test_agentloop_no_recall_within_retry():
+    now = [0.0]
+    fa = FakeAgent(None, None)
+    lp = agent_loop(fa, [BAD] * 10, clock=lambda: now[0])
+    lp.step(); lp.step()  # noqa: E702  -> episode 1, nothing applied
+    assert len(fa.calls) == 1
+    now[0] = AGENT_RETRY_S - 1
+    lp.step()
+    assert len(fa.calls) == 1  # violation persists, but no quota burn
+    now[0] = AGENT_RETRY_S + 1
+    lp.step()
+    assert len(fa.calls) == 2
+
+
+def test_agentloop_logs_agent_event():
+    fa = FakeAgent({"router": "r2", "prefix": H2_LAN, "local_pref": 400, "reason": "agent"})
+    lp = agent_loop(fa, [BAD, BAD])
+    lp.step(); lp.step()  # noqa: E702
+    ev = next(e for e in lp.events if e["event"] == "agent")
+    assert {"mode", "requests", "steps", "prompt_tokens", "completion_tokens", "latency_s",
+            "last_status"} <= set(ev) and "transcript" not in ev
+    assert lp.episodes[-1]["transcript"]
+    assert [e["event"] for e in lp.events] == ["detected", "agent", "applied"]

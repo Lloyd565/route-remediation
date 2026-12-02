@@ -10,7 +10,7 @@ proposal leaves the violation in place, so it is re-proposed next cycle.
 import threading
 import time
 
-from gateway.remediate import H2_LAN, LOSS_HIGH, LOSS_LOW, PRIMARY_NH
+from gateway.remediate import H2_LAN, LOSS_HIGH, LOSS_LOW, PRIMARY_NH, expected_exit
 from gateway.vtysh import get_best_path
 from telemetry.probe import get_link_packet_loss
 
@@ -76,18 +76,26 @@ class ThresholdLoop:
         if not self._open:
             self._open = True
             self._log("detected", signals=s, reason=p["reason"])
+        for prop, res in self.act(p, s):
+            self._log(res["status"], reason=res["reason"], proposal_reason=p["reason"],
+                      t_apply=res["t_apply"], t_verified=res["t_verified"])
+            if res["status"] == "applied":
+                # State follows the change's effect, not its label: an agent's
+                # proposal carries no "degraded"/"recovered" meaning.
+                self.state = "DEGRADED" if expected_exit(prop) == "r2" else "NORMAL"
+                self._bad = self._good = self._mis = 0
+                self._open = False
+
+    def act(self, p, s):
+        """Turn a detected violation into [(proposal, execute result)]. The baseline
+        applies its fixed proposal; AgentLoop overrides this to ask the LLM."""
         self._log("proposed", proposal=p)
         try:
             res = self.remediator.execute(p)
         except Exception as e:  # execute promises not to raise; a bug must not kill the loop
             res = {"status": "error", "reason": f"execute raised: {e}"[-300:],
                    "t_apply": None, "t_verified": None}
-        self._log(res["status"], reason=res["reason"], proposal_reason=p["reason"],
-                  t_apply=res["t_apply"], t_verified=res["t_verified"])
-        if res["status"] == "applied":
-            self.state = "DEGRADED" if p["reason"] == "degraded" else "NORMAL"
-            self._bad = self._good = self._mis = 0
-            self._open = False
+        return [(p, res)]
 
     def run(self, stop: threading.Event):
         while not stop.is_set():
