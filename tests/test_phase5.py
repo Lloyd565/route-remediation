@@ -171,3 +171,94 @@ def test_missing_key(monkeypatch):
     monkeypatch.setattr(llm, "load_dotenv", lambda *a, **k: False)  # ignore a real .env
     with pytest.raises(LLMError, match="GROQ_API_KEY not set"):
         LLMClient()
+
+
+# --- Toolbox (fake probe / best_path / remediator) ------------------------------------
+
+import json  # noqa: E402
+
+from agent.tools import APPLY_ONLY, TOOLS, Toolbox  # noqa: E402
+from gateway.remediate import H2_LAN, Remediator  # noqa: E402
+
+BEST = {"next_hop": "10.255.0.1", "local_pref": 200, "as_path": "65002 65004"}
+LOSS = {"interface": "r1-r4", "peer": "10.1.4.4", "link_up": True, "loss_pct": 20.0,
+        "rtt_avg_ms": 0.05, "qdisc_dropped": 17}
+
+
+class RecRemediator:
+    def __init__(self, status="applied"):
+        self.status, self.proposals = status, []
+
+    def execute(self, p):
+        self.proposals.append(p)
+        return {"status": self.status, "reason": "fake", "t_apply": 1.0, "t_verified": 2.0}
+
+
+def box(rem=None, best=BEST):
+    return Toolbox(None, rem or RecRemediator(), probe=lambda net, i: dict(LOSS, interface=i),
+                   best_path=lambda r, p: best)
+
+
+def call(tb, name, **args):
+    return tb.call(name, json.dumps(args))
+
+
+def test_tool_schemas():
+    assert [t["function"]["name"] for t in TOOLS] == \
+        ["query_bgp_routes", "get_link_packet_loss", "apply_local_preference"]
+    assert [t["function"]["name"] for t in APPLY_ONLY] == ["apply_local_preference"]
+
+
+def test_tool_query_summary():
+    assert call(box(), "query_bgp_routes", router_id="r3") == \
+        {"router": "r3", "prefix": H2_LAN, **BEST}
+
+
+def test_tool_query_bad_router():
+    assert "error" in call(box(), "query_bgp_routes", router_id="r9")
+
+
+def test_tool_query_no_route():
+    assert call(box(best=None), "query_bgp_routes", router_id="r3") == {"error": "no route"}
+
+
+def test_tool_loss_summary():
+    r = call(box(), "get_link_packet_loss", interface_id="r1-r4")
+    assert set(r) == {"interface", "link_up", "loss_pct", "rtt_avg_ms", "qdisc_dropped"}
+
+
+@pytest.mark.parametrize("intf", ["h1-r3", "r1-r9;reboot", 7])
+def test_tool_loss_bad_interface(intf):
+    assert "error" in call(box(), "get_link_packet_loss", interface_id=intf)
+
+
+def test_tool_apply_maps_proposal():
+    rem = RecRemediator()
+    r = call(box(rem), "apply_local_preference", router_id="r2", prefix=H2_LAN, preference_val=250)
+    assert rem.proposals == [{"router": "r2", "prefix": H2_LAN, "local_pref": 250, "reason": "agent"}]
+    assert r == {"status": "applied", "reason": "fake"}
+
+
+def test_tool_apply_string_not_coerced():
+    rem = Remediator(None, probe=lambda net, i: {"link_up": True, "loss_pct": 0.0})
+    r = call(box(rem), "apply_local_preference", router_id="r2", prefix=H2_LAN, preference_val="250")
+    assert r["status"] == "rejected"
+
+
+def test_tool_bad_json_and_unknown():
+    assert "error" in box().call("query_bgp_routes", "{")
+    assert "error" in box().call("query_bgp_routes", "[1]")
+    assert "error" in call(box(), "rm_rf", x=1)
+
+
+def test_tool_extra_or_missing_arg():
+    assert "error" in call(box(), "query_bgp_routes", router_id="r3", x=1)
+    assert "error" in call(box(), "apply_local_preference", router_id="r2")
+
+
+def test_tool_backend_exception_is_error():
+    def boom(*a):
+        raise RuntimeError("vtysh died")
+    tb = Toolbox(None, RecRemediator(), probe=boom, best_path=boom)
+    assert "error" in call(tb, "query_bgp_routes", router_id="r3")
+    assert "error" in call(tb, "get_link_packet_loss", interface_id="r1-r4")
