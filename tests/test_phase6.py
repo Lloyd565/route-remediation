@@ -134,7 +134,17 @@ def test_net_slm_loss_ramp(six_net, mode):
     ramp.start()
     try:
         # Observe, don't demand: ramp is 30s, then 40% loss; a failed episode waits 30s.
-        failover = _watch(lambda: _nh() == "10.255.0.2", 90)
+        # Only a failover the LOOP made counts (state DEGRADED is set only by a verified
+        # change). With BGP timers 3/9, sustained 40% loss can drop the r1-r4 session
+        # and BGP fails over by itself: seen live, recorded separately, not credited.
+        bgp_self = []
+
+        def agent_failover():
+            nh = _nh()
+            if nh == "10.255.0.2" and lp.state != "DEGRADED" and not bgp_self:
+                bgp_self.append(True)
+            return nh == "10.255.0.2" and lp.state == "DEGRADED"
+        failover = _watch(agent_failover, 90)
         stop_ramp.set()
         ramp.join(10)
         inject.clear_loss(six_net, "r1-r4")
@@ -151,7 +161,8 @@ def test_net_slm_loss_ramp(six_net, mode):
         reset_edges()
     reqs = sum(ep["requests"] for ep in lp.episodes)
     toks = sum(ep["prompt_tokens"] + ep["completion_tokens"] for ep in lp.episodes)
-    print(f"  slm {mode}: failover={failover}s revert={revert}s episodes={len(lp.episodes)} "
+    print(f"  slm {mode}: failover={failover}s revert={revert}s bgp_self_failover={bool(bgp_self)} "
+          f"episodes={len(lp.episodes)} "
           f"requests={reqs} tokens={toks}")
     assert not t.is_alive()
     assert not [e for e in lp.events if e.get("last_status") == "error"]
