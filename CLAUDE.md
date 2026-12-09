@@ -149,6 +149,13 @@ verification the config is rolled back.
 - bfdd works in the Mininet netns (peers up ~1.4 s). Static BFD under 40% loss flaps the session:
   the path oscillated 12 times and never held 5 s on r2 (pilot). BFD is on ONLY in static runs.
 - `experiments/out/` is written by root: delete with sudo-python or use a new `--out` file.
+- Path watcher samples r3 every 0.1 s, started AFTER make_loop: at 0.5 s with a method-dependent
+  phase, flap MTTR read static 0.06 s vs loops 0.49 s (artifact; now 0.13 vs 0.15 s).
+- Flap success = final egress only (spec); `backup_while_up_s` reports time held on r2 over a
+  healthy r1-r4 (threshold pilot 17.8 s, static 3.6 s). `path_changes` counts [t_fault, t_end].
+- Runner: a loop thread alive after join(300) -> exit 2 (rerun resumes); every-LLM-call-unreachable
+  (conn error/5xx) -> run "error" (retried); exceptions in one run are recorded, campaign goes on;
+  reset() fails if a seq 5 survives on an edge.
 - Pilot (1 run/cell): threshold gradual 14.9 s / metric 7.4 s; groq-zeroshot 13.7 / 8.4 s;
   groq-react gradual 19.9 s, metric FAILED (applied no-op r1 lp 200 twice); SLM failed gradual and
   metric; every method passes flap (protocol fast-failover). Groq smoke 798 ms. gpt-oss can 400

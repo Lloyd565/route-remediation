@@ -239,12 +239,9 @@ def test_pending_skips_done():
 
 
 def test_quota_stops_groq_only():
-    from experiments.campaign import is_daily_quota, next_runs
+    from experiments.campaign import is_daily_quota
     assert is_daily_quota([{"error": "daily quota: tokens per day (TPD)"}])
     assert not is_daily_quota([{"error": "HTTP 429"}, {}])
-    runs = [("flap", "threshold", 0), ("flap", "groq-react", 0), ("flap", "slm-react", 0)]
-    assert next_runs(runs, groq_blocked=True) == [("flap", "threshold", 0), ("flap", "slm-react", 0)]
-    assert next_runs(runs, groq_blocked=False) == runs
 
 
 def test_append_roundtrip(tmp_path):
@@ -312,3 +309,121 @@ def test_net_probe_under_delay(six_net):
         assert s["loss_pct"] < 20 and s["rtt_avg_ms"] >= 50
     finally:
         inject.clear_loss(six_net, "r1-r4")
+
+
+# --- final review fixes ---------------------------------------------------------------
+
+def test_flap_records_backup_while_primary_up():
+    # I3: loop pinned traffic on r2 from 5.5 to 24 although r1-r4 was up again at 3.
+    o = flap(path=P(0, PRI_NH, 0.2, BAK_NH, 3.5, PRI_NH, 5.5, BAK_NH, 24, PRI_NH))
+    assert o["backup_while_up_s"] == 19.0  # 3..3.5 and 5.5..24 on BAK with the link up
+
+
+def test_path_changes_only_inside_fault_window():
+    # M8: warm-up/reset transients and post-run moves are not the fault's oscillation.
+    o = outcome(t_fault=0.0, t_end=140.0,
+                path=P(-9, PRI_NH, -5, BAK_NH, -4, PRI_NH, 22, BAK_NH, 86, PRI_NH, 150, BAK_NH))
+    assert o["path_changes"] == 2
+
+
+def test_backend_down_only_for_unreachable_server():
+    from experiments.campaign import backend_down
+    assert backend_down([{"status": "error"}, {"status": "http 503"}])
+    assert not backend_down([{"status": "error"}, {"status": "ok"}])
+    assert not backend_down([{"status": "http 400"}])  # model misbehaved: a real result
+    assert not backend_down([])  # no LLM calls (threshold/static, or nothing detected)
+
+
+def test_llm_http_status_recorded():
+    from test_phase5 import status_err
+    c, _ = client(FakeCreate(status_err(openai.BadRequestError, 400)))
+    with pytest.raises(LLMError):
+        c.chat(HI, [], "auto")
+    assert c.calls[-1]["status"] == "http 400"
+
+
+class _Net(dict):
+    def __init__(self):
+        super().__init__(h2=type("H", (), {"popen": lambda *a, **k: type("P", (), {"terminate": lambda s: None})()})())
+
+
+def _fake_main_env(monkeypatch, tmp_path, one_run):
+    from experiments import run
+    from topo import six_router
+    monkeypatch.setattr(run.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(run, "meta", lambda a, m: {"type": "meta"})
+    monkeypatch.setattr(run.time, "sleep", lambda s: None)
+    monkeypatch.setattr(run, "one_run", one_run)
+    monkeypatch.setattr(six_router, "start", lambda: _Net())
+    monkeypatch.setattr(six_router, "stop", lambda net: None)
+    out = tmp_path / "c.jsonl"
+    return run, out
+
+
+def _lines(out):
+    return [json.loads(x) for x in out.read_text().splitlines() if '"run"' in x]
+
+
+def test_main_stops_on_zombie_loop(monkeypatch, tmp_path):
+    # I1: a loop thread that outlived join() could still touch the next run's network.
+    calls = []
+
+    def one_run(net, f, m, i):
+        calls.append(i)
+        return {"type": "run", "run_id": f"{f}:{m}:{i}", "status": "error",
+                "error": "loop thread still running after 300s"}, []
+    run, out = _fake_main_env(monkeypatch, tmp_path, one_run)
+    rc = run.main(["--methods", "threshold", "--faults", "flap", "--runs", "3", "--out", str(out)])
+    assert rc == 2 and calls == [0] and _lines(out)[0]["status"] == "error"
+
+
+def test_main_continues_after_run_exception(monkeypatch, tmp_path):
+    # M6: one transient vtysh error must not end a 7 h unattended campaign.
+    def one_run(net, f, m, i):
+        if i == 0:
+            raise RuntimeError("vtysh: transient")
+        return {"type": "run", "run_id": f"{f}:{m}:{i}", "status": "ok", "error": None}, []
+    run, out = _fake_main_env(monkeypatch, tmp_path, one_run)
+    assert run.main(["--methods", "threshold", "--faults", "flap", "--runs", "2", "--out", str(out)]) == 0
+    st = [(r["run_id"], r["status"]) for r in _lines(out)]
+    assert st == [("flap:threshold:0", "error"), ("flap:threshold:1", "ok")]
+
+
+def test_reset_detects_leftover_remediation(monkeypatch):
+    # M7: a seq 5 left on r2 masks the next metric error; reset must not report success.
+    from experiments import run
+    from gateway import vtysh as vt
+    for name in ("clear_loss", "clear_flap", "clear_metric_error", "bfd"):
+        monkeypatch.setattr(inject, name, lambda *a, **k: None)
+    monkeypatch.setattr(vt, "get_best_path", lambda r, p: {"next_hop": PRI_NH})
+
+    def fake_vtysh(router, *cmds, **kw):
+        if cmds == ("show running-config",):
+            return "route-map ISP-B-IN permit 5\n set local-preference 100\n" if router == "r2" else ""
+        return ""
+    monkeypatch.setattr(vt, "vtysh", fake_vtysh)
+    assert run.reset({"r1": None}) is False
+
+
+def test_main_quota_skips_groq_cells_only(monkeypatch, tmp_path):
+    # Quota ends the groq cell and later groq cells; non-Groq cells of later faults still run.
+    seen = []
+
+    def one_run(net, f, m, i):
+        seen.append((f, m, i))
+        st = "quota" if m == "groq-react" else "ok"
+        return {"type": "run", "run_id": f"{f}:{m}:{i}", "status": st, "error": None}, []
+    run, out = _fake_main_env(monkeypatch, tmp_path, one_run)
+    assert run.main(["--methods", "threshold", "groq-react", "--faults", "metric", "flap",
+                     "--runs", "2", "--out", str(out)]) == 0
+    assert seen == [("metric", "threshold", 0), ("metric", "threshold", 1), ("metric", "groq-react", 0),
+                    ("flap", "threshold", 0), ("flap", "threshold", 1)]
+
+
+def test_append_after_cut_off_line(tmp_path):
+    # M4: a kill mid-write leaves no newline; the next record must not be glued onto it.
+    from experiments.campaign import append, completed
+    out = tmp_path / "c.jsonl"
+    out.write_text('{"type": "run", "run_id": "a", "sta')
+    append(out, {"type": "run", "run_id": "b", "status": "ok"})
+    assert completed(out) == {"b"}

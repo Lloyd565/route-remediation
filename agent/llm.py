@@ -134,7 +134,7 @@ class LLMClient:
                 delay = min(self._retry_after(e) or self._backoff(attempt), RETRY_AFTER_CAP_S)
                 last = "HTTP 429"
             except openai.APIStatusError as e:
-                call["latency_s"] = time.time() - t0
+                call.update(latency_s=time.time() - t0, status=f"http {e.status_code}")
                 self.limiter.settle(est, 0)
                 if e.status_code < 500:  # 400 tool_use_failed, 401, 404...: not transient
                     raise LLMError(self._redact(f"HTTP {e.status_code}: {e.message}"[:300])) from None

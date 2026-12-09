@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -27,6 +28,9 @@ from experiments.outcome import outcome  # noqa: E402
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WARMUP_S = 10.0
 END_S = {"gradual": 150.0, "metric": 90.0, "flap": 80.0}   # observation end, from t_fault
+PATH_PERIOD_S = 0.1   # r3 path watcher; protocol-credited times have this resolution
+LOOP_JOIN_S = 300
+ZOMBIE = f"loop thread still running after {LOOP_JOIN_S}s"
 PRI = "10.255.0.1"
 H2_IP = "10.0.2.10"
 EPISODE_KEYS = ("mode", "requests", "steps", "latency_s", "prompt_tokens", "completion_tokens",
@@ -85,6 +89,7 @@ def meta(args, methods):
             "methods": methods, "faults": args.faults, "runs": args.runs,
             "groq_model": DEFAULT_MODEL, "local_model": os.environ.get("LOCAL_LLM_MODEL", LOCAL_MODEL),
             "loss_high": LOSS_HIGH, "loss_low": LOSS_LOW, "bgp_timers": "3/9", "bfd": "frr defaults",
+            "path_period_s": PATH_PERIOD_S,
             "sysctl": {k: _read(f"/proc/sys/{k.replace('.', '/')}")
                        for k in ("net.core.netdev_max_backlog", "net.ipv4.ip_forward")},
             "ollama": ollama, "smoke": smoke(methods)}
@@ -104,6 +109,10 @@ def reset(net):
     for r, rm in (("r1", "ISP-A-IN"), ("r2", "ISP-B-IN")):
         with contextlib.suppress(Exception):  # absent when nothing was remediated
             vtysh(r, "configure terminal", f"no route-map {rm} permit 5", "end")
+        # The suppress above also hides real failures: a seq 5 left behind would mask
+        # the next metric error, so check it is really gone.
+        if f"route-map {rm} permit 5" in vtysh(r, "show running-config"):
+            return False
         vtysh(r, "clear bgp ipv4 unicast * soft in")
     t0 = time.time()
     while time.time() - t0 < 15:
@@ -188,7 +197,7 @@ def one_run(net, fault, method, i):
     rec = {"type": "run", "run_id": rid, "method": method, "fault": fault, "i": i,
            "t_start": time.time(), "status": "error", "error": None}
     if not reset(net):
-        rec["error"] = "reset: primary path did not come back within 15s"
+        rec["error"] = "reset: seq 5 left on an edge, or primary path not back within 15s"
         return rec, []
     length = WARMUP_S + END_S[fault]
     iperf = net["h1"].popen(["iperf3", "-c", H2_IP, "-t", str(int(length) + 2), "-i", "1", "-J"],
@@ -200,10 +209,11 @@ def one_run(net, fault, method, i):
         cur = read_cpu()
         pct, prev[0] = cpu_pct(prev[0], cur), cur
         return {"pct": pct}
-    path_s = Sampler(lambda: {"nh": (get_best_path("r3", "10.0.2.0/24") or {}).get("next_hop")},
-                     0.5).start()
     cpu_s = Sampler(cpu, 1.0).start()
     loop, llm = make_loop(net, method)
+    # Started after make_loop: static's BFD setup (~0.4 s) must not shift its phase.
+    path_s = Sampler(lambda: {"nh": (get_best_path("r3", "10.0.2.0/24") or {}).get("next_hop")},
+                     PATH_PERIOD_S).start()
     stop = threading.Event()
     t = threading.Thread(target=loop.run, args=(stop,), daemon=True) if loop else None
     if t:
@@ -215,9 +225,9 @@ def one_run(net, fault, method, i):
     finally:
         stop.set()
         if t:
-            # An agent episode can be mid-request (local worst case ~4 min): wait it out
-            # rather than let a live loop touch the next run's network.
-            t.join(300)
+            # An agent episode can be mid-request: wait it out rather than let a live
+            # loop touch the next run's network (main exits if it is still alive).
+            t.join(LOOP_JOIN_S)
         rec["path"] = transitions(path_s.stop())
         rec["cpu"] = [{"t": s["t"], "pct": s["pct"]} for s in cpu_s.stop()]
         try:
@@ -233,9 +243,11 @@ def one_run(net, fault, method, i):
     transcripts = [{"run_id": rid, "episode": k, "messages": ep.get("transcript", [])}
                    for k, ep in enumerate(episodes)]
     if t and t.is_alive():
-        rec["error"] = "loop thread still running after 300s"
+        rec["error"] = ZOMBIE
     elif campaign.is_daily_quota(rec["episodes"]):
         rec["status"], rec["error"] = "quota", "groq daily quota exhausted"
+    elif campaign.backend_down(rec["llm_calls"]):
+        rec["error"] = "llm backend unreachable for the whole run"  # an outage, not a result
     else:
         rec["status"] = "ok"
         rec["outcome"] = outcome(rec)
@@ -285,13 +297,23 @@ def main(argv=None):
         try:
             time.sleep(15)  # first convergence (~13 s); reset() then confirms the primary path
             for i in idx:
-                rec, tr = one_run(net, fault, method, i)
+                try:
+                    rec, tr = one_run(net, fault, method, i)
+                except Exception:  # e.g. a transient vtysh error: record it, keep going
+                    rec, tr = {"type": "run", "run_id": campaign.run_id(fault, method, i),
+                               "status": "error", "error": traceback.format_exc()[-500:]}, []
                 campaign.append(args.out, rec)
-                for x in tr:
-                    campaign.append(transcripts_path, x)
+                if rec["status"] == "ok":  # retried runs would otherwise duplicate run_ids
+                    for x in tr:
+                        campaign.append(transcripts_path, x)
                 o = rec.get("outcome") or {}
                 print(f"  {rec['run_id']}: {rec['status']} success={o.get('success')} "
                       f"mttr={o.get('mttr_s')} {rec['error'] or ''}", flush=True)
+                if rec["error"] == ZOMBIE:
+                    # Its thread may still apply a change later, unseen by any record. Only
+                    # exiting the process kills it (daemon); rerunning resumes from here.
+                    print("stopping: rerun the same command to resume")
+                    return 2
                 if rec["status"] == "quota":
                     groq_blocked = True
                     break

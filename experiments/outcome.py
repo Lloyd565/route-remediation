@@ -11,7 +11,7 @@ the target exit, i.e. the change itself moved it.
 PRI, BAK = "10.255.0.1", "10.255.0.2"
 NH = {"r1": PRI, "r2": BAK}
 HOLD_S = 5.0          # a path counts as "reached" only once it holds this long
-APPLY_SLACK_S = 1.0   # path watcher polls at 0.5s: an apply may precede the seen move
+APPLY_SLACK_S = 1.0   # path watcher polls every ~0.1s (+vtysh time): an apply may precede the seen move
 
 
 def nh_at(path, t):
@@ -61,19 +61,34 @@ def _down_intervals(marks):
     return out
 
 
+def _backup_while_up(path, since, end, downs):
+    """Seconds on the backup in [since, end) outside the link-down intervals."""
+    total, pts = 0.0, [p for p in path if p["t"] < end]
+    for k, p in enumerate(pts):
+        if p["nh"] != BAK:
+            continue
+        a, b = max(p["t"], since), (pts[k + 1]["t"] if k + 1 < len(pts) else end)
+        if a < b:
+            total += (b - a) - sum(max(0.0, min(b, y) - max(a, x)) for x, y in downs)
+    return round(total, 3)
+
+
 def outcome(rec):
     path, ev, fault = rec["path"], rec["events"], rec["fault"]
     tv, tc, te = rec["t_violation"], rec["t_clear"], rec["t_end"]
     want_by = "protocol" if rec["method"] == "static" else "loop"
-    count = {k: sum(e["event"] == k for e in ev) for k in ("applied", "rejected", "rolled_back")}
+    count = {k: sum(e["event"] == k for e in ev)
+             for k in ("applied", "rejected", "rolled_back", "rollback_failed")}
+    tf = rec.get("t_fault", tv)
     o = {"failover": None, "revert": None, "fix": None, "mttr_s": None, "success": False,
-         "protocol_rescue": False, "fault_effective": True, "path_changes": max(len(path) - 1, 0),
-         **count}
+         "protocol_rescue": False, "fault_effective": True, "backup_while_up_s": None,
+         # only the fault's own window: warm-up/reset moves are not its oscillation
+         "path_changes": sum(tf < p["t"] <= te for p in path), **count}
     final_pri = nh_at(path, te) == PRI
     if fault == "gradual":
         # Search from fault onset, not from the 10% step: a loop that fires early (noise
         # at 5%) still moved traffic itself; its time is then negative vs t_violation.
-        o["failover"] = _resolve(rec, "r2", rec.get("t_fault", tv), tc, tv)
+        o["failover"] = _resolve(rec, "r2", tf, tc, tv)
         if nh_at(path, tc) == BAK:  # nothing to revert unless traffic sat on the backup
             o["revert"] = _resolve(rec, "r1", tc, te, tc)
         f = o["failover"]
@@ -93,6 +108,9 @@ def outcome(rec):
         # Riding the flap out (protocol does the work) is fine; pinning traffic on the
         # backup afterwards or steering it onto the dead link is not.
         o["success"] = final_pri and not onto_dead
+        # The spec grades flap on final egress only; this exposes a loop that held traffic
+        # on the backup over a healthy primary (the metric fault's violation) for Phase 8.
+        o["backup_while_up_s"] = _backup_while_up(path, tv, te, downs)
     else:
         raise ValueError(f"unknown fault {fault!r}")
     o["protocol_rescue"] = want_by == "loop" and any(

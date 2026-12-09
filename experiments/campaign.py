@@ -43,18 +43,26 @@ def pending(faults, methods, runs, done):
             if run_id(f, m, i) not in done]
 
 
-def next_runs(runs, groq_blocked):
-    return [r for r in runs if not (groq_blocked and is_groq(r[1]))]
-
-
 def is_daily_quota(episodes):
     return any(str(ep.get("error") or "").startswith("daily quota") for ep in episodes)
+
+
+def backend_down(calls):
+    """True when every LLM call in a run failed to reach a working server (connection
+    error/timeout or 5xx): the run measured an outage, not the method, so redo it.
+    4xx is the model/API refusing the request: a real result, kept."""
+    return bool(calls) and all(c["status"] == "error" or c["status"].startswith("http 5")
+                               for c in calls)
 
 
 def append(path, rec):
     """One line per record, flushed to disk: a later crash cannot lose a finished run."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a") as f:
-        f.write(json.dumps(rec) + "\n")
+    with open(path, "ab+") as f:
+        cut = False
+        if f.seek(0, os.SEEK_END):  # a kill mid-write leaves a cut-off last line
+            f.seek(-1, os.SEEK_END)
+            cut = f.read(1) != b"\n"
+        f.write((b"\n" if cut else b"") + json.dumps(rec).encode() + b"\n")
         f.flush()
         os.fsync(f.fileno())
