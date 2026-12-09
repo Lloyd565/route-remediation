@@ -52,6 +52,28 @@ def test_local_limiter_never_blocks():
         c.limiter.acquire(50_000)  # would block Groq's 25 RPM / 7K TPM
 
 
+def test_local_reads_dotenv_on_first_call(monkeypatch):
+    # README puts the overrides in .env: the FIRST make_llm must already see them.
+    from agent import llm
+    monkeypatch.delenv("LOCAL_LLM_MODEL", raising=False)
+    # setenv via monkeypatch, not os.environ: a raw write leaked into the live tests.
+    monkeypatch.setattr(llm, "load_dotenv",
+                        lambda *a, **k: monkeypatch.setenv("LOCAL_LLM_MODEL", "from-dotenv"))
+    assert make_llm("local").model == "from-dotenv"
+
+
+def test_local_does_not_hammer_a_dead_server():
+    # Every attempt can take the 120s timeout while the loop is blind: retry once only.
+    import httpx2
+    import openai
+    c = make_llm("local")
+    c.create = FakeCreate(openai.APIConnectionError(request=httpx2.Request("POST", "http://x")))
+    c.sleep = lambda s: None
+    with pytest.raises(Exception):
+        c.chat([{"role": "user", "content": "hi"}], [], "auto")
+    assert len(c.create.calls) == 2
+
+
 def test_unknown_backend():
     with pytest.raises(ValueError):
         make_llm("gpt")
@@ -165,5 +187,6 @@ def test_net_slm_loss_ramp(six_net, mode):
           f"episodes={len(lp.episodes)} "
           f"requests={reqs} tokens={toks}")
     assert not t.is_alive()
-    assert not [e for e in lp.events if e.get("last_status") == "error"]
+    # llm_error too: a dead server or a missing model must not pass as "SLM did nothing".
+    assert not [e for e in lp.events if e.get("last_status") in ("error", "llm_error")]
     assert _nh() == "10.255.0.1"  # pipeline + reset leave the network on the primary

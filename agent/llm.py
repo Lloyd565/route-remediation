@@ -171,6 +171,7 @@ def make_llm(backend="groq"):
     Only the client differs; Agent, tools and the remediation pipeline are shared, so
     Phase 7 compares who decides, not how decisions are executed.
     """
+    load_dotenv()  # the local overrides below may live in .env (LLMClient loads it too late)
     if backend == "groq":
         return LLMClient()
     if backend == "local":
@@ -182,5 +183,9 @@ def make_llm(backend="groq"):
                          # No quota locally: a limiter that never blocks.
                          limiter=RateLimiter(rpm=10**6, tpm=10**9),
                          # CPU inference: ~2s warm, ~9s cold (model load) per request.
-                         timeout=120, reasoning_effort=None)
+                         timeout=120, reasoning_effort=None,
+                         # No quota to back off from, and a timed-out CPU generation may
+                         # still occupy the server: 5 retries x 120s would leave the loop
+                         # blind for ~12 min. One retry caps it at ~4 min.
+                         max_retries=1)
     raise ValueError(f"unknown LLM backend {backend!r}")
