@@ -15,6 +15,23 @@ cp .env.example .env                           # fill GROQ_API_KEY (Phase 5+)
 
 Requires: Ubuntu 22.04, Mininet 2.3, FRR 8.1 (`apt install frr`), iperf3, fping.
 
+## Local SLM (Phase 6)
+
+Ollama runs per user (no sudo). CPU-only here, so the GPU libraries are skipped
+(83 MB instead of ~2.7 GB):
+
+```bash
+curl -fLO https://ollama.com/download/ollama-linux-amd64.tar.zst
+mkdir -p ~/.local/ollama
+tar --zstd -xf ollama-linux-amd64.tar.zst -C ~/.local/ollama \
+    --exclude='*cuda*' --exclude='*rocm*' --exclude='*vulkan*' --exclude='*hip*'
+~/.local/ollama/bin/ollama serve &          # must be running for Phase 6 live tests
+~/.local/ollama/bin/ollama pull qwen2.5:3b  # ~1.9 GB in ~/.ollama
+```
+
+Optional overrides in `.env`: `LOCAL_LLM_MODEL` (default `qwen2.5:3b`),
+`LOCAL_LLM_URL` (default `http://localhost:11434/v1`).
+
 ## Testbeds
 
 ```bash
