@@ -41,6 +41,22 @@ sudo .venv/bin/python -m pytest tests -v -s
 # from the host while it runs:  sudo vtysh --config_dir /tmp/frr -N r1
 ```
 
+## Experiments (Phase 7)
+
+6 methods (`static` BFD/BGP, `threshold`, `groq-zeroshot`, `groq-react`, `slm-zeroshot`,
+`slm-react`) × 3 faults (`gradual`, `metric`, `flap`) × N runs, one JSON line per run:
+
+```bash
+~/.local/ollama/bin/ollama serve &                                  # for slm-*
+sudo -n .venv/bin/python experiments/run.py --dry-run               # what is still to run
+sudo -n .venv/bin/python experiments/run.py --runs 10               # full sweep, ~7 h
+sudo -n .venv/bin/python experiments/run.py --methods threshold --faults flap --runs 1
+```
+
+Output: `experiments/out/campaign.jsonl` (+ `transcripts.jsonl`). Rerunning the same
+command skips finished runs, so a crash or Groq's daily quota (200K tokens; the 60 Groq
+runs need ~2 days) just means running it again later.
+
 | Dir | Purpose |
 |---|---|
 | `topo/` | Mininet topologies, one FRR instance per router |
