@@ -245,3 +245,49 @@ def test_append_roundtrip(tmp_path):
     append(f, {"type": "run", "run_id": "flap:static:0", "status": "ok"})
     append(f, {"type": "run", "run_id": "flap:static:1", "status": "ok"})
     assert completed(f) == {"flap:static:0", "flap:static:1"}
+
+
+# --- Task 5: collectors -------------------------------------------------------------
+
+def test_cpu_pct():
+    from experiments.collect import cpu_pct
+    # fields: user nice system idle iowait irq softirq steal
+    prev = (100, 0, 100, 700, 100, 0, 0, 0)
+    cur = (130, 0, 120, 740, 110, 0, 0, 0)  # +50 busy, +40 idle, +10 iowait of +100
+    assert cpu_pct(prev, cur) == 50.0
+
+
+IPERF = json.dumps({"intervals": [
+    {"sum": {"start": 0.0, "end": 1.0, "bits_per_second": 9.0e8}},
+    {"sum": {"start": 1.0, "end": 2.0, "bits_per_second": 4.5e8}},
+]})
+
+
+def test_parse_iperf():
+    from experiments.collect import parse_iperf
+    assert parse_iperf(IPERF, 100.0) == [{"t": 101.0, "bps": 9.0e8}, {"t": 102.0, "bps": 4.5e8}]
+
+
+def test_parse_iperf_partial():
+    from experiments.collect import parse_iperf
+    assert parse_iperf(IPERF[:40], 100.0) == []  # iperf3 killed mid-JSON
+    assert parse_iperf("", 100.0) == []
+
+
+def test_transitions():
+    from experiments.collect import transitions
+    s = [{"t": 0, "nh": "A"}, {"t": 1, "nh": "A"}, {"t": 2, "nh": "B"}, {"t": 3, "nh": "B"},
+         {"t": 4, "nh": "A"}]
+    assert transitions(s) == [{"t": 0, "nh": "A"}, {"t": 2, "nh": "B"}, {"t": 4, "nh": "A"}]
+
+
+def test_sampler_collects_and_stops():
+    import time
+    from experiments.collect import Sampler
+    n = iter(range(1000))
+    s = Sampler(lambda: {"v": next(n)}, period_s=0.01)
+    s.start()
+    time.sleep(0.1)
+    out = s.stop()
+    assert len(out) >= 3 and [x["v"] for x in out] == list(range(len(out)))
+    assert all("t" in x for x in out)
