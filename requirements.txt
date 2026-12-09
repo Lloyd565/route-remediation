@@ -4,3 +4,6 @@ pytest>=7
 # Added now because Phase 5 needs them; Groq is OpenAI-compatible.
 openai>=1.0
 python-dotenv>=1.0
+# apt's python3-brotli 1.0.9 leaks in via --system-site-packages; httpx2 (openai SDK)
+# then asks Groq for br responses and crashes decoding them (no output_buffer_limit).
+brotli>=1.2
