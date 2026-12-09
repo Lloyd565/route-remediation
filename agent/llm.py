@@ -18,6 +18,8 @@ from dotenv import load_dotenv
 
 GROQ_URL = "https://api.groq.com/openai/v1"
 DEFAULT_MODEL = "openai/gpt-oss-20b"
+LOCAL_URL = "http://localhost:11434/v1"  # Ollama's OpenAI-compatible API (Phase 6)
+LOCAL_MODEL = "qwen2.5:3b"
 MAX_TOKENS = 1024  # one routing decision; gpt-oss reasoning tokens count here too
 WINDOW_S = 60.0
 
@@ -70,8 +72,12 @@ class RateLimiter:
 
 class LLMClient:
     def __init__(self, model=None, api_key=None, base_url=GROQ_URL, limiter=None,
-                 max_retries=5, create=None, sleep=time.sleep):
+                 max_retries=5, create=None, sleep=time.sleep, timeout=30,
+                 reasoning_effort="medium"):
         self._secret = api_key or ""
+        self.base_url = base_url
+        # A gpt-oss knob: None omits it (Ollama's qwen2.5 answers 400 when it is sent).
+        self.reasoning_effort = reasoning_effort
         if create is None:
             load_dotenv()
             self._secret = api_key or os.environ.get("GROQ_API_KEY", "")
@@ -80,7 +86,7 @@ class LLMClient:
             # max_retries=0: the SDK's own retries would bypass our limiter and our
             # accounting of requests per episode.
             create = openai.OpenAI(api_key=self._secret, base_url=base_url, max_retries=0,
-                                   timeout=30).chat.completions.create
+                                   timeout=timeout).chat.completions.create
         self.model = model or os.environ.get("LLM_MODEL", DEFAULT_MODEL)
         self.limiter = limiter or RateLimiter()
         self.max_retries, self.create, self.sleep = max_retries, create, sleep
@@ -98,7 +104,9 @@ class LLMClient:
         # (5/5 rejected); medium chose a winning lp (3/3). Same for both modes so the
         # mode comparison stays fair.
         kw = {"model": self.model, "messages": messages, "temperature": 0,
-              "reasoning_effort": "medium", "max_completion_tokens": MAX_TOKENS}
+              "max_completion_tokens": MAX_TOKENS}
+        if self.reasoning_effort:
+            kw["reasoning_effort"] = self.reasoning_effort
         if tools:
             kw.update(tools=tools, tool_choice=tool_choice)
         est = estimate_tokens(messages, tools, MAX_TOKENS)
@@ -155,3 +163,24 @@ class LLMClient:
                                                "arguments": c.function.arguments}}
                                  for c in m.tool_calls]
         return out
+
+
+def make_llm(backend="groq"):
+    """LLMClient for a backend: "groq" (cloud, rate-limited) or "local" (Ollama SLM).
+
+    Only the client differs; Agent, tools and the remediation pipeline are shared, so
+    Phase 7 compares who decides, not how decisions are executed.
+    """
+    if backend == "groq":
+        return LLMClient()
+    if backend == "local":
+        return LLMClient(model=os.environ.get("LOCAL_LLM_MODEL", LOCAL_MODEL),
+                         # Ollama ignores the key, the SDK requires one. Not "local": _redact would
+                         # turn "localhost" in error messages into "***host".
+                         api_key="sk-unused-by-ollama",
+                         base_url=os.environ.get("LOCAL_LLM_URL", LOCAL_URL),
+                         # No quota locally: a limiter that never blocks.
+                         limiter=RateLimiter(rpm=10**6, tpm=10**9),
+                         # CPU inference: ~2s warm, ~9s cold (model load) per request.
+                         timeout=120, reasoning_effort=None)
+    raise ValueError(f"unknown LLM backend {backend!r}")
