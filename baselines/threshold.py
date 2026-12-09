@@ -77,13 +77,17 @@ class ThresholdLoop:
             self._open = True
             self._log("detected", signals=s, reason=p["reason"])
         for prop, res in self.act(p, s):
+            applied = res["status"] == "applied"
+            # The verified exit when the pipeline reports it; test fakes don't.
+            exit_ = (res.get("exit") or expected_exit(prop)) if applied else None
+            # proposal + exit let the experiment runner tell a change that moved
+            # traffic from one that landed where BGP had already moved it.
             self._log(res["status"], reason=res["reason"], proposal_reason=p["reason"],
-                      t_apply=res["t_apply"], t_verified=res["t_verified"])
-            if res["status"] == "applied":
+                      t_apply=res["t_apply"], t_verified=res["t_verified"],
+                      proposal=prop, exit=exit_)
+            if applied:
                 # State follows the change's effect, not its label: an agent's
                 # proposal carries no "degraded"/"recovered" meaning.
-                # The verified exit when the pipeline reports it; test fakes don't.
-                exit_ = res.get("exit") or expected_exit(prop)
                 self.state = "DEGRADED" if exit_ == "r2" else "NORMAL"
                 self._bad = self._good = self._mis = 0
                 self._open = False

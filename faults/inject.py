@@ -26,22 +26,24 @@ def _node(net, intf):
 
 # --- 1. loss ramp -------------------------------------------------------------
 
-def set_loss(net, intf, pct):
+def set_loss(net, intf, pct, delay_ms=0):
     # netem on the local egress of `intf`: hits h1->h2 traffic (in scope) and the
-    # probe's echo requests, so get_link_packet_loss sees it.
-    netexec(_node(net, intf), f"tc qdisc replace dev {intf} root netem loss {pct}%")
+    # probe's echo requests, so get_link_packet_loss sees it. delay_ms: the T06
+    # slide's ">50 ms, 5 %" degradation (Phase 7); 0 keeps the Phase 3 command.
+    delay = f"delay {delay_ms}ms " if delay_ms else ""
+    netexec(_node(net, intf), f"tc qdisc replace dev {intf} root netem {delay}loss {pct}%")
 
 
 def clear_loss(net, intf):
     netexec(_node(net, intf), f"tc qdisc del dev {intf} root")  # no-op error if none
 
 
-def loss_ramp(net, intf="r1-r4", steps=(2, 5, 10, 20, 40), hold_s=10, stop=None):
+def loss_ramp(net, intf="r1-r4", steps=(2, 5, 10, 20, 40), hold_s=10, stop=None, delay_ms=0):
     """Raise loss step by step, holding each for hold_s. Leaves the last step
     applied (a degraded link stays degraded); call clear_loss() to end the fault."""
     stop = stop or threading.Event()
     for pct in steps:
-        set_loss(net, intf, pct)
+        set_loss(net, intf, pct, delay_ms)
         if stop.wait(hold_s):
             return
 
@@ -92,3 +94,20 @@ def link_flap(net, intf="r1-r4", count=3, down_s=3, up_s=10, stop=None):
 
 def clear_flap(net, intf="r1-r4"):
     netexec(_node(net, intf), f"ip link set {intf} up")
+
+
+# --- static BFD/BGP baseline (Phase 7) ------------------------------------------
+
+BFD_LINKS = ("r1-r4", "r4-r1", "r2-r5", "r5-r2")  # both ends of each eBGP session
+
+
+def bfd(net, on):
+    """Enable/disable BFD on the two eBGP WAN sessions (both ends: BFD needs a peer).
+
+    Only the "static" experiment method turns it on: left on, BFD would fail over by
+    itself during other methods' runs and muddy who resolved the fault.
+    """
+    for intf in BFD_LINKS:
+        router, peer_ip = link_ends(net, intf)
+        vtysh(router.name, "configure terminal", "router bgp",
+              f"{'' if on else 'no '}neighbor {peer_ip} bfd", "end")

@@ -41,6 +41,7 @@ LINKS = [  # (a, b, /24 subnet prefix)
 NETWORKS = {"r3": "10.0.1.0/24", "r6": "10.0.2.0/24"}  # LANs originated into BGP
 # Baseline egress policy (edge router, eBGP peer) -> (route-map, local-pref).
 # Seq 100: gateway.apply_local_pref owns seq 5 in these maps (see its docstring).
+BFD_ROUTERS = ("r1", "r2", "r4", "r5")  # ends of the two eBGP WAN sessions
 WAN_POLICY = {("r1", "r4"): ("ISP-A-IN", 200), ("r2", "r5"): ("ISP-B-IN", 100)}
 
 
@@ -123,6 +124,9 @@ def start():
         if r in INTERNAL:
             confs["ospfd"] = ospfd_conf(r)
         confs["bgpd"] = bgpd_conf(r)
+        if r in BFD_ROUTERS:
+            # Idle until a session asks for it: only the Phase 7 static baseline does.
+            confs["bfdd"] = f"hostname {r}\n"
         start_frr(net[r], confs)
     return net
 
