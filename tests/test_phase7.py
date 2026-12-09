@@ -193,3 +193,55 @@ def test_metric_never_effective():
 
 def test_metric_static_fails():
     assert not metric(method="static", path=P(0, PRI_NH, 1, BAK_NH))["success"]
+
+
+# --- Task 4: campaign store, resume, ordering, quota rule (pure) -----------------------
+
+import json  # noqa: E402
+
+
+def test_resume_ignores_non_ok(tmp_path):
+    from experiments.campaign import completed
+    f = tmp_path / "c.jsonl"
+    f.write_text("\n".join([
+        json.dumps({"type": "meta"}),
+        json.dumps({"type": "run", "run_id": "gradual:static:0", "status": "ok"}),
+        json.dumps({"type": "run", "run_id": "gradual:static:1", "status": "error"}),
+        json.dumps({"type": "run", "run_id": "gradual:groq-react:0", "status": "quota"}),
+        '{"type": "run", "run_id": "gradual:threshold:0", "sta',  # killed mid-write
+        "",
+    ]))
+    assert completed(f) == {"gradual:static:0"}
+    assert completed(tmp_path / "missing.jsonl") == set()
+
+
+def test_pending_order_groq_last():
+    from experiments.campaign import METHODS, pending
+    ids = [f"{f}:{m}:{i}" for f, m, i in pending(("gradual",), METHODS, 2, set())]
+    assert ids[:2] == ["gradual:static:0", "gradual:static:1"]
+    methods = [i.split(":")[1] for i in ids]
+    assert methods.index("groq-zeroshot") > methods.index("slm-react")  # quota-bound last
+    assert len(ids) == 12
+
+
+def test_pending_skips_done():
+    from experiments.campaign import pending
+    out = pending(("metric",), ("threshold",), 3, {"metric:threshold:1"})
+    assert out == [("metric", "threshold", 0), ("metric", "threshold", 2)]
+
+
+def test_quota_stops_groq_only():
+    from experiments.campaign import is_daily_quota, next_runs
+    assert is_daily_quota([{"error": "daily quota: tokens per day (TPD)"}])
+    assert not is_daily_quota([{"error": "HTTP 429"}, {}])
+    runs = [("flap", "threshold", 0), ("flap", "groq-react", 0), ("flap", "slm-react", 0)]
+    assert next_runs(runs, groq_blocked=True) == [("flap", "threshold", 0), ("flap", "slm-react", 0)]
+    assert next_runs(runs, groq_blocked=False) == runs
+
+
+def test_append_roundtrip(tmp_path):
+    from experiments.campaign import append, completed
+    f = tmp_path / "sub" / "c.jsonl"
+    append(f, {"type": "run", "run_id": "flap:static:0", "status": "ok"})
+    append(f, {"type": "run", "run_id": "flap:static:1", "status": "ok"})
+    assert completed(f) == {"flap:static:0", "flap:static:1"}
