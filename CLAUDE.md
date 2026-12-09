@@ -138,6 +138,21 @@ verification the config is rolled back.
 - BGP timers 3/9: sustained 40% loss (last loss_ramp step) can drop the r1-r4 session, and BGP
   fails over BY ITSELF (seen once: path on r2 at 63s with no applied change; back 2s after
   clear). Phase 7 must attribute MTTR to `applied` events, never to path observations alone.
+- Phase 7 runner: `experiments/run.py` (campaign/outcome/collect modules). Assignment spec =
+  `docs/Screenshot from 2026-12-09 16-2*.png` (3 faults x zero-shot vs ReAct x 10 runs, vs static
+  BFD/BGP, static script, local SLM). Gradual fault = netem delay 50ms + loss 5/10/20/40%.
+- fping in `-c` mode defaults its reply timeout to the `-p` period (10 ms): any RTT > 10 ms read
+  as 100% loss. Probe now passes `-t 1000` (found by the Phase 7 pilot, test_net_probe_under_delay).
+- Outcome attribution: a path move counts for the loop only if its applied change happened while
+  traffic was not yet on that exit; "reached" = held 5 s. Gradual failover is searched from t_fault
+  (a loop acting before the 10% step gets a negative time).
+- bfdd works in the Mininet netns (peers up ~1.4 s). Static BFD under 40% loss flaps the session:
+  the path oscillated 12 times and never held 5 s on r2 (pilot). BFD is on ONLY in static runs.
+- `experiments/out/` is written by root: delete with sudo-python or use a new `--out` file.
+- Pilot (1 run/cell): threshold gradual 14.9 s / metric 7.4 s; groq-zeroshot 13.7 / 8.4 s;
+  groq-react gradual 19.9 s, metric FAILED (applied no-op r1 lp 200 twice); SLM failed gradual and
+  metric; every method passes flap (protocol fast-failover). Groq smoke 798 ms. gpt-oss can 400
+  "Tool choice is required, but model did not call a tool" (recorded as llm_error).
 - Shared test helpers/fixture (`wait_for`, `six_net`, PRIMARY) live in `tests/conftest.py`.
 - Dev-only: Claude can iterate without sudo using a user-namespace sandbox
   (`unshare -Urnm`, tmpfs over /var/run/frr,/etc/frr,/var/tmp,/tmp, bind-mounted
@@ -161,5 +176,8 @@ verification the config is rolled back.
   (Toolbox), `agent/agent.py` (zero-shot/ReAct), `agent/loop.py` (AgentLoop), `tests/test_phase5.py`.
 - [x] **Phase 6** (116/116 incl. live Groq + live SLM + real network, as real root,
   2026-12-09): `agent/llm.py` (`make_llm`, local backend), `tests/test_phase6.py`, README setup.
-- [ ] **Phase 7:** experiment runner + JSONL logs.
+- [x] **Phase 7** (146/146 incl. live Groq + SLM + real network, as real root, 2026-12-09;
+  pilot 18/18 cells ok): `experiments/` (run.py, campaign.py, outcome.py, collect.py),
+  hooks in llm/threshold/inject/six_router/probe, `tests/test_phase7.py`. Full campaign:
+  `sudo -n .venv/bin/python experiments/run.py --runs 10` (~7 h, Groq quota -> 2 days).
 - [ ] **Phase 8:** analysis.
