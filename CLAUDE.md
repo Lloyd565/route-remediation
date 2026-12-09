@@ -131,7 +131,7 @@ verification the config is rolled back.
   extract: 80 MB), model `qwen2.5:3b` in `~/.ollama`. `ollama serve` is started by hand; SLM
   tests skip when it is down. `make_llm("groq"|"local")` builds the client; local sends NO
   `reasoning_effort` (Ollama: 400 "does not support thinking"), never-blocking limiter,
-  timeout 120s. CPU latency: ~9s cold, ~2-5s warm per request; ReAct episodes 16-48s.
+  timeout 120s, max_retries=1 (a dead/slow server must not blind the loop ~12 min), make_llm loads .env first. CPU latency: ~9s cold, ~2-5s warm per request; ReAct episodes 16-48s.
 - SLM outcomes (loss ramp, real net, 3 runs): never failed over by itself. Zero-shot proposes
   r1 lp 200 (rejected while r1-r4 is degraded); ReAct ends rejected/no_action after 4-5 requests.
   Safe throughout: the rule-checker blocked every harmful proposal.
@@ -159,7 +159,7 @@ verification the config is rolled back.
   Live loss ramp: react failover 20.6s / revert 43.7s, 4 requests; zeroshot 18.6s / 42.7s,
   3 requests): `agent/llm.py` (LLMClient + RateLimiter), `agent/tools.py`
   (Toolbox), `agent/agent.py` (zero-shot/ReAct), `agent/loop.py` (AgentLoop), `tests/test_phase5.py`.
-- [x] **Phase 6** (114/114 incl. live Groq + live SLM + real network, as real root,
+- [x] **Phase 6** (116/116 incl. live Groq + live SLM + real network, as real root,
   2026-12-09): `agent/llm.py` (`make_llm`, local backend), `tests/test_phase6.py`, README setup.
 - [ ] **Phase 7:** experiment runner + JSONL logs.
 - [ ] **Phase 8:** analysis.
