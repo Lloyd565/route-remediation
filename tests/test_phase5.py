@@ -123,7 +123,7 @@ def test_chat_sends_fixed_params():
     msg, _ = c.chat([{"role": "user", "content": "hi"}], [], "auto")
     kw = fc.calls[0]
     assert (kw["model"], kw["reasoning_effort"], kw["temperature"], kw["max_completion_tokens"]) == \
-        ("m", "low", 0, 1024)
+        ("m", "medium", 0, 1024)
     assert "tools" not in kw  # an empty tools list is rejected by some endpoints
     assert set(msg) == {"role", "content"}
 

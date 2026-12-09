@@ -94,8 +94,11 @@ class LLMClient:
 
     def chat(self, messages, tools, tool_choice="auto"):
         """One completion. Returns (assistant message dict, usage dict)."""
+        # "medium", not "low": at low effort zero-shot copied r2's baseline lp 100
+        # (5/5 rejected); medium chose a winning lp (3/3). Same for both modes so the
+        # mode comparison stays fair.
         kw = {"model": self.model, "messages": messages, "temperature": 0,
-              "reasoning_effort": "low", "max_completion_tokens": MAX_TOKENS}
+              "reasoning_effort": "medium", "max_completion_tokens": MAX_TOKENS}
         if tools:
             kw.update(tools=tools, tool_choice=tool_choice)
         est = estimate_tokens(messages, tools, MAX_TOKENS)
