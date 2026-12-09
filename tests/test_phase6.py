@@ -61,3 +61,98 @@ def test_local_errors_keep_localhost():
     # The dummy key is redacted from error text; it must not mangle the server's URL.
     assert make_llm("local")._redact("connection to localhost:11434 refused") == \
         "connection to localhost:11434 refused"
+
+
+# --- live local SLM (skipped unless `ollama serve` has the model) ------------------------
+# These assert completion and safety, never that the SLM picks the right change: a
+# wrong-but-safe SLM is a Phase 7 result, not a bug.
+
+import json  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+import urllib.request  # noqa: E402
+
+from agent.agent import Agent  # noqa: E402
+from agent.loop import AgentLoop  # noqa: E402
+from agent.tools import Toolbox  # noqa: E402
+from gateway.remediate import H2_LAN, Remediator  # noqa: E402
+from gateway.vtysh import get_best_path  # noqa: E402
+from test_phase5 import ANOM, BEST, FAKE_LOSS, CheckingRemediator, report, reset_edges  # noqa: E402
+
+
+def ollama_ready():
+    try:
+        c = make_llm("local")
+        with urllib.request.urlopen(f"{c.base_url}/models", timeout=1) as r:
+            return any(m["id"] == c.model for m in json.load(r)["data"])
+    except Exception:  # down, wrong URL, model not pulled: all mean "skip"
+        return False
+
+
+slm = pytest.mark.skipif(not ollama_ready(), reason="ollama not serving the model")
+
+
+@slm
+@pytest.mark.parametrize("mode", ["zeroshot", "react"])
+def test_slm_fake_net(mode):
+    rem = CheckingRemediator()
+    tb = Toolbox(None, rem, probe=lambda net, i: dict(FAKE_LOSS[i]), best_path=lambda r, p: BEST)
+    r = Agent(make_llm("local"), tb, mode=mode).handle(ANOM)
+    report(r)
+    for p, ok, why in rem.checked:
+        print(f"  proposal {p} -> {ok} {why}")
+    assert r["last_status"] not in ("llm_error", "error"), r.get("error")
+    # "applied" must come from a proposal the real rule-checker accepted.
+    assert r["last_status"] != "applied" or any(ok for _, ok, _ in rem.checked)
+
+
+def _nh():
+    return (get_best_path("r3", H2_LAN) or {}).get("next_hop")
+
+
+def _watch(pred, timeout):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        if pred():
+            return round(time.monotonic() - t0, 1)
+        time.sleep(0.5)
+    return None
+
+
+@slm
+@pytest.mark.parametrize("mode", ["react", "zeroshot"])
+def test_net_slm_loss_ramp(six_net, mode):
+    from faults import inject
+    reset_edges()
+    rem = Remediator(six_net)
+    lp = AgentLoop(six_net, rem, Agent(make_llm("local"), Toolbox(six_net, rem), mode=mode))
+    stop, stop_ramp = threading.Event(), threading.Event()
+    t = threading.Thread(target=lp.run, args=(stop,), daemon=True)
+    t.start()
+    ramp = threading.Thread(target=inject.loss_ramp, args=(six_net,),
+                            kwargs={"hold_s": 6, "stop": stop_ramp}, daemon=True)
+    ramp.start()
+    try:
+        # Observe, don't demand: ramp is 30s, then 40% loss; a failed episode waits 30s.
+        failover = _watch(lambda: _nh() == "10.255.0.2", 90)
+        stop_ramp.set()
+        ramp.join(10)
+        inject.clear_loss(six_net, "r1-r4")
+        # Without a failover there is nothing to revert: None, not a trivial 0.1s.
+        revert = _watch(lambda: lp.state == "NORMAL" and _nh() == "10.255.0.1", 60) if failover else None
+    finally:
+        stop_ramp.set()
+        inject.clear_loss(six_net, "r1-r4")
+        stop.set()
+        t.join(30)
+        for e in lp.events:
+            print(f"    {e['event']:<10} {e['state']:<9} "
+                  f"{ {k: e[k] for k in ('last_status', 'requests', 'latency_s', 'applied', 'error') if k in e} }")
+        reset_edges()
+    reqs = sum(ep["requests"] for ep in lp.episodes)
+    toks = sum(ep["prompt_tokens"] + ep["completion_tokens"] for ep in lp.episodes)
+    print(f"  slm {mode}: failover={failover}s revert={revert}s episodes={len(lp.episodes)} "
+          f"requests={reqs} tokens={toks}")
+    assert not t.is_alive()
+    assert not [e for e in lp.events if e.get("last_status") == "error"]
+    assert _nh() == "10.255.0.1"  # pipeline + reset leave the network on the primary
