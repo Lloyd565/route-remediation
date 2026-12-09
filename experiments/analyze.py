@@ -73,6 +73,8 @@ def row(fault, method, rs):
         "fault": fault, "method": method, "n": len(rs),
         "effective": sum(o["fault_effective"] for o in os_),
         "success": sum(o["success"] for o in os_),
+        "success_pct": round(100 * sum(o["success"] for o in os_) / len(rs)),
+        "mttr_mean_s": round(st.mean(mttr), 2) if mttr else None,
         "mttr_med_s": _med(mttr), "mttr_iqr_s": _iqr(mttr),
         "mttr_min_s": min(mttr) if mttr else None, "mttr_max_s": max(mttr) if mttr else None,
         "protocol_rescue": sum(o["protocol_rescue"] for o in os_),
@@ -84,6 +86,9 @@ def row(fault, method, rs):
         "llm_requests_med": _med(calls) if any(calls) else None,
         "llm_tokens_med": _med(toks) if any(toks) else None,
         "llm_latency_med_s": _med(lat),
+        # inference overhead per incident (run): time spent waiting on the model, all calls
+        "llm_time_med_ms": _med([1000 * sum(c["latency_s"] or 0 for c in r.get("llm_calls", []))
+                                 for r in rs]) if any(calls) else None,
         "cpu_med_pct": _med([_window_mean(r.get("cpu", []), "pct", r["t_fault"], r["t_end"]) for r in rs]),
         "throughput_ratio_med": _med(tput),
     }
@@ -104,11 +109,12 @@ def fmt(v):
 
 
 def markdown(rows):
-    cols = [("method", "Method"), ("n", "n"), ("success", "Success"), ("mttr_med_s", "MTTR med (s)"),
+    cols = [("method", "Method"), ("n", "n"), ("success", "Success"), ("mttr_mean_s", "MTTR mean (s)"), ("mttr_med_s", "MTTR med (s)"),
             ("mttr_iqr_s", "IQR"), ("protocol_rescue", "Protocol rescue"),
             ("backup_while_up_med_s", "On backup, primary up (s)"), ("path_changes_med", "Path changes"),
             ("applied_med", "Applied"), ("rejected_med", "Rejected"), ("llm_requests_med", "LLM req"),
             ("llm_tokens_med", "Tokens"), ("llm_latency_med_s", "LLM latency (s)"),
+            ("llm_time_med_ms", "LLM time/incident (ms)"),
             ("cpu_med_pct", "CPU %"), ("throughput_ratio_med", "Throughput ratio")]
     lines = []
     for f in FAULTS:
@@ -118,7 +124,7 @@ def markdown(rows):
         lines += [f"## {f}", "", "| " + " | ".join(h for _, h in cols) + " |",
                   "|" + "---|" * len(cols)]
         for r in fr:
-            cells = [f"{r['success']}/{r['n']}" + (f" ({r['effective']} effective)"
+            cells = [f"{r['success']}/{r['n']} ({r['success_pct']}%)" + (f" ({r['effective']} effective)"
                                                    if r["effective"] < r["n"] else "")
                      if k == "success" else fmt(r[k]) for k, _ in cols]
             lines.append("| " + " | ".join(cells) + " |")

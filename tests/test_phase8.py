@@ -26,6 +26,6 @@ def test_summary_from_jsonl(tmp_path):
     f.write_text("\n".join(json.dumps(x) for x in lines) + "\ncut-off{")
     assert analyze.main([str(f), "--out", str(tmp_path / "r")]) == 0
     (r,) = analyze.summarize(analyze.load([str(f)]))
-    assert (r["n"], r["success"], r["mttr_med_s"]) == (3, 3, 14)  # 10, 20, 14 after t_violation
+    assert (r["n"], r["success"], r["mttr_med_s"], r["mttr_mean_s"]) == (3, 3, 14, 14.67)  # 10, 20, 14 after t_violation
     assert r["throughput_ratio_med"] == 0.5
-    assert (tmp_path / "r" / "mttr.png").exists() and "| threshold | 3 | 3/3 |" in (tmp_path / "r" / "summary.md").read_text()
+    assert (tmp_path / "r" / "mttr.png").exists() and "| threshold | 3 | 3/3 (100%) |" in (tmp_path / "r" / "summary.md").read_text()
