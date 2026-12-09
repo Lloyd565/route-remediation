@@ -419,6 +419,19 @@ def test_agentloop_state_from_exit():
     assert lp.state == "NORMAL" and fa.calls[1]["kind"] == "recovered"
 
 
+def test_agentloop_state_follows_verified_exit():
+    # Live run: after failover (r2 300), the agent "reverted" with r1 lp 200. That is a
+    # no-op (egress stays on r2), yet the baseline guess said r1 and the loop went NORMAL.
+    rem = RecRemediator()
+    fa = FakeAgent({"router": "r1", "prefix": H2_LAN, "local_pref": 200, "reason": "agent"})
+    lp = AgentLoop(None, rem, fa, observe=lambda: GOOD_ON_BACKUP, clock=lambda: 0.0)
+    lp.state = "DEGRADED"
+    rem.last_result = {"status": "applied", "t_apply": 1.0, "t_verified": 2.0, "exit": "r2"}
+    for _ in range(5):
+        lp.step()
+    assert fa.calls and lp.state == "DEGRADED"
+
+
 def test_agentloop_no_recall_within_retry():
     now = [0.0]
     fa = FakeAgent(None, None)

@@ -40,5 +40,8 @@ class AgentLoop(ThresholdLoop):
                             "t_apply": None, "t_verified": None})]
         self._next_call = None
         last = getattr(self.remediator, "last_result", None) or {}
+        # "exit" is the verified egress: the state must follow it, not a baseline guess
+        # (e.g. r1 lp 200 while r2 sits at 300 changes nothing: egress stays on r2).
         return [(ep["applied"], {"status": "applied", "reason": "agent",
-                                 "t_apply": last.get("t_apply"), "t_verified": last.get("t_verified")})]
+                                 "t_apply": last.get("t_apply"), "t_verified": last.get("t_verified"),
+                                 "exit": last.get("exit")})]
