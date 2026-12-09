@@ -22,6 +22,9 @@ LOCAL_URL = "http://localhost:11434/v1"  # Ollama's OpenAI-compatible API (Phase
 LOCAL_MODEL = "qwen2.5:3b"
 MAX_TOKENS = 1024  # one routing decision; gpt-oss reasoning tokens count here too
 WINDOW_S = 60.0
+# A daily-limit retry-after can be hours: sleeping that long would freeze the loop
+# thread past the end of an experiment run.
+RETRY_AFTER_CAP_S = 60.0
 
 
 class LLMError(RuntimeError):
@@ -90,6 +93,8 @@ class LLMClient:
         self.model = model or os.environ.get("LLM_MODEL", DEFAULT_MODEL)
         self.limiter = limiter or RateLimiter()
         self.max_retries, self.create, self.sleep = max_retries, create, sleep
+        # One entry per HTTP attempt (Phase 7 telemetry); the experiment runner drains it.
+        self.calls = []
 
     def _redact(self, text):
         return text.replace(self._secret, "***") if self._secret else text
@@ -113,18 +118,29 @@ class LLMClient:
         last = ""
         for attempt in range(self.max_retries + 1):
             self.limiter.acquire(est)
+            t0 = time.time()
+            call = {"t": t0, "latency_s": None, "status": "error",
+                    "prompt_tokens": None, "completion_tokens": None}
+            self.calls.append(call)
             try:
                 r = self.create(**kw)
             except openai.RateLimitError as e:
+                call.update(latency_s=time.time() - t0, status="429")
                 self.limiter.settle(est, 0)  # the request counted, its tokens did not
-                delay = self._retry_after(e) or self._backoff(attempt)
+                # Groq names the exhausted limit; a per-day one won't clear within a run,
+                # so retrying only blinds the loop. The runner reads this prefix.
+                if "per day" in str(e).lower():
+                    raise LLMError(self._redact(f"daily quota: {e}"[:300])) from None
+                delay = min(self._retry_after(e) or self._backoff(attempt), RETRY_AFTER_CAP_S)
                 last = "HTTP 429"
             except openai.APIStatusError as e:
+                call["latency_s"] = time.time() - t0
                 self.limiter.settle(est, 0)
                 if e.status_code < 500:  # 400 tool_use_failed, 401, 404...: not transient
                     raise LLMError(self._redact(f"HTTP {e.status_code}: {e.message}"[:300])) from None
                 delay, last = self._backoff(attempt), f"HTTP {e.status_code}"
             except openai.APIConnectionError as e:  # includes APITimeoutError
+                call["latency_s"] = time.time() - t0
                 self.limiter.settle(est, 0)
                 delay, last = self._backoff(attempt), type(e).__name__
             except openai.APIError as e:  # e.g. APIResponseValidationError: not transient
@@ -140,6 +156,9 @@ class LLMClient:
                     # A 200 with no usage/choices must surface as LLMError, not kill the loop.
                     raise LLMError(f"malformed response: {type(e).__name__}") from None
                 self.limiter.settle(est, usage["total_tokens"])
+                call.update(latency_s=time.time() - t0, status="ok",
+                            prompt_tokens=usage["prompt_tokens"],
+                            completion_tokens=usage["completion_tokens"])
                 return msg, usage
             if attempt < self.max_retries:
                 self.sleep(delay)
