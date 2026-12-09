@@ -109,10 +109,21 @@ verification the config is rolled back.
 - openai SDK 3.x depends on `httpx2` (not `httpx`): build test errors with `httpx2.Response`.
   The SDK client runs with `max_retries=0`: our LLMClient owns retries so the limiter
   and per-episode request counts stay accurate.
+- apt's `python3-brotli` 1.0.9 leaks into the venv (system-site-packages): httpx2 then asks
+  Groq for `br` and crashes decoding (`process() takes no keyword arguments`). Fixed by
+  `brotli>=1.2` in requirements.txt. Offline tests never see real responses: they can't catch it.
+- `reasoning_effort="medium"` (both modes): at "low", zero-shot copied r2's baseline lp 100
+  (5/5 rejected by the rule-checker; a usable data point for the report), medium chose 300 (3/3).
 - Agent prompt gives facts and rules, NOT the baseline's lp values (250/100).
   `Toolbox.call` never raises; apply goes through `Remediator.execute`.
   `Remediator.last_result` carries t_apply/t_verified for the agent's MTTR events.
-- Loop state after an applied change follows `expected_exit(proposal)`, not the reason label.
+- `expected_exit(p, lps)` predicts egress from LIVE edge local-prefs (`read_edge_lps`: locPrf
+  of each edge's own `peer.type == "external"` path, None if absent). Agents revert by RAISING
+  r1 (lp 300/400), so baseline assumptions mispredicted later failovers. `Remediator.lps` is
+  injectable (offline tests pass a baseline lambda). Ties -> r1 (lower router-id), verified live.
+- Loop state after an applied change follows the verified `res["exit"]` (AgentLoop copies it
+  from `Remediator.last_result`), falling back to `expected_exit(proposal)` only for test fakes.
+  A no-op agent change (r1 lp 200 while r2 is at 300) must leave the state DEGRADED.
   AgentLoop won't re-ask the LLM for 30s after an episode that changed nothing (quota).
 - Agent may change r1 OR r2: per-run reset must clear seq 5 on both
   (`reset_edges` in tests/test_phase5.py).
@@ -133,8 +144,9 @@ verification the config is rolled back.
 - [x] **Phase 4** (51/51 tests incl. Phase 1–3 pass as real root, 2026-12-03):
   `gateway/remediate.py` (shared `Remediator`: rule_check/execute), `baselines/threshold.py`
   (`ThresholdLoop`), `tests/test_phase4.py`.
-- [~] **Phase 5** (offline: 95 passed + 4 live SKIPPED as real root, 2026-12-03; live Groq
-  tests PENDING a key in `.env`): `agent/llm.py` (LLMClient + RateLimiter), `agent/tools.py`
+- [x] **Phase 5** (103/103 incl. live Groq + real network, as real root, 2026-12-09.
+  Live loss ramp: react failover 20.6s / revert 43.7s, 4 requests; zeroshot 18.6s / 42.7s,
+  3 requests): `agent/llm.py` (LLMClient + RateLimiter), `agent/tools.py`
   (Toolbox), `agent/agent.py` (zero-shot/ReAct), `agent/loop.py` (AgentLoop), `tests/test_phase5.py`.
 - [ ] **Phase 6:** local SLM baseline.
 - [ ] **Phase 7:** experiment runner + JSONL logs.
