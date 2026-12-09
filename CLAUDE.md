@@ -127,6 +127,17 @@ verification the config is rolled back.
   AgentLoop won't re-ask the LLM for 30s after an episode that changed nothing (quota).
 - Agent may change r1 OR r2: per-run reset must clear seq 5 on both
   (`reset_edges` in tests/test_phase5.py).
+- Local SLM (Phase 6): Ollama 0.40.21 per user in `~/.local/ollama` (GPU libs excluded at
+  extract: 80 MB), model `qwen2.5:3b` in `~/.ollama`. `ollama serve` is started by hand; SLM
+  tests skip when it is down. `make_llm("groq"|"local")` builds the client; local sends NO
+  `reasoning_effort` (Ollama: 400 "does not support thinking"), never-blocking limiter,
+  timeout 120s. CPU latency: ~9s cold, ~2-5s warm per request; ReAct episodes 16-48s.
+- SLM outcomes (loss ramp, real net, 3 runs): never failed over by itself. Zero-shot proposes
+  r1 lp 200 (rejected while r1-r4 is degraded); ReAct ends rejected/no_action after 4-5 requests.
+  Safe throughout: the rule-checker blocked every harmful proposal.
+- BGP timers 3/9: sustained 40% loss (last loss_ramp step) can drop the r1-r4 session, and BGP
+  fails over BY ITSELF (seen once: path on r2 at 63s with no applied change; back 2s after
+  clear). Phase 7 must attribute MTTR to `applied` events, never to path observations alone.
 - Shared test helpers/fixture (`wait_for`, `six_net`, PRIMARY) live in `tests/conftest.py`.
 - Dev-only: Claude can iterate without sudo using a user-namespace sandbox
   (`unshare -Urnm`, tmpfs over /var/run/frr,/etc/frr,/var/tmp,/tmp, bind-mounted
@@ -148,6 +159,7 @@ verification the config is rolled back.
   Live loss ramp: react failover 20.6s / revert 43.7s, 4 requests; zeroshot 18.6s / 42.7s,
   3 requests): `agent/llm.py` (LLMClient + RateLimiter), `agent/tools.py`
   (Toolbox), `agent/agent.py` (zero-shot/ReAct), `agent/loop.py` (AgentLoop), `tests/test_phase5.py`.
-- [ ] **Phase 6:** local SLM baseline.
+- [x] **Phase 6** (114/114 incl. live Groq + live SLM + real network, as real root,
+  2026-12-09): `agent/llm.py` (`make_llm`, local backend), `tests/test_phase6.py`, README setup.
 - [ ] **Phase 7:** experiment runner + JSONL logs.
 - [ ] **Phase 8:** analysis.
