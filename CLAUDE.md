@@ -187,4 +187,7 @@ verification the config is rolled back.
   pilot 18/18 cells ok): `experiments/` (run.py, campaign.py, outcome.py, collect.py),
   hooks in llm/threshold/inject/six_router/probe, `tests/test_phase7.py`. Full campaign:
   `sudo -n .venv/bin/python experiments/run.py --runs 10` (~7 h, Groq quota -> 2 days).
-- [ ] **Phase 8:** analysis.
+- [ ] **Phase 8:** analysis. `experiments/analyze.py <jsonl...> --out <dir>` (built on pilot data,
+  `tests/test_phase8.py`): recomputes outcomes, last "ok" per run_id wins, writes summary.md/csv +
+  mttr.png. Pilot flap 0.49 s rows for LLM methods are the old 0.5 s sampler (pilot2). Remaining:
+  run on the real campaign, report text.
