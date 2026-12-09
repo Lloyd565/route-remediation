@@ -450,6 +450,8 @@ import threading  # noqa: E402
 
 from dotenv import load_dotenv  # noqa: E402
 
+from gateway.vtysh import get_best_path  # noqa: E402
+
 load_dotenv()
 live = pytest.mark.skipif(not os.environ.get("GROQ_API_KEY"), reason="GROQ_API_KEY not set (.env)")
 
