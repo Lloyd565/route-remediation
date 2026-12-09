@@ -32,6 +32,9 @@ def link_ends(net, interface_id):
     return node, far.IP()
 
 
+PROBE_TIMEOUT_MS = 1000
+
+
 def get_link_packet_loss(net, interface_id, count=100, interval_ms=10):
     """Probe one link from its local end. Returns only what the agent needs.
 
@@ -39,7 +42,10 @@ def get_link_packet_loss(net, interface_id, count=100, interval_ms=10):
     qdisc_dropped is cumulative since the qdisc was created (reset by fault clear).
     """
     node, peer = link_ends(net, interface_id)
-    out = netexec(node, f"fping -c {count} -p {interval_ms} -q {peer}")
+    # -t: in -c mode fping's per-reply timeout defaults to the -p period (10 ms), so any
+    # RTT above 10 ms (the T06 fault adds 50 ms delay) counted as 100% loss. 1 s is far
+    # above any delay we inject and adds at most ~1 s at the end of a lossy probe.
+    out = netexec(node, f"fping -c {count} -p {interval_ms} -t {PROBE_TIMEOUT_MS} -q {peer}")
     m = _FPING.search(out)
     if not m:
         raise RuntimeError(f"{interface_id}: unexpected fping output: {out.strip()}")

@@ -144,6 +144,14 @@ def test_gradual_loop_failover_and_revert():
     assert o["success"] and o["mttr_s"] == 12 and o["applied"] == 2
 
 
+def test_gradual_loop_acting_before_violation_is_still_loop():
+    # A loop may fire before the official 10% step (noise at 5%, or a bad probe as in the
+    # first pilot). It moved traffic itself: credit the loop, with a negative time.
+    o = outcome(t_fault=0.0, path=P(0, PRI_NH, 8, BAK_NH, 86, PRI_NH),
+                events=[applied("r2", 7, 8), applied("r1", 85, 86)])
+    assert o["failover"] == {"t": 8, "s": -2, "by": "loop"} and o["success"]
+
+
 def test_gradual_protocol_rescue_not_success():
     o = outcome(path=P(0, PRI_NH, 60, BAK_NH, 82, PRI_NH))
     assert o["failover"]["by"] == "protocol"
@@ -291,3 +299,16 @@ def test_sampler_collects_and_stops():
     out = s.stop()
     assert len(out) >= 3 and [x["v"] for x in out] == list(range(len(out)))
     assert all("t" in x for x in out)
+
+
+def test_net_probe_under_delay(six_net):
+    # fping's -c timeout defaults to the -p period (10 ms): with the T06 slide's 50 ms
+    # delay every reply "timed out" and the probe read 100% loss at 5% (pilot run).
+    from telemetry.probe import get_link_packet_loss
+    try:
+        inject.set_loss(six_net, "r1-r4", 5, delay_ms=50)
+        s = get_link_packet_loss(six_net, "r1-r4")
+        print(f"  5% loss + 50ms delay -> {s}")
+        assert s["loss_pct"] < 20 and s["rtt_avg_ms"] >= 50
+    finally:
+        inject.clear_loss(six_net, "r1-r4")

@@ -71,7 +71,9 @@ def outcome(rec):
          **count}
     final_pri = nh_at(path, te) == PRI
     if fault == "gradual":
-        o["failover"] = _resolve(rec, "r2", tv, tc, tv)
+        # Search from fault onset, not from the 10% step: a loop that fires early (noise
+        # at 5%) still moved traffic itself; its time is then negative vs t_violation.
+        o["failover"] = _resolve(rec, "r2", rec.get("t_fault", tv), tc, tv)
         if nh_at(path, tc) == BAK:  # nothing to revert unless traffic sat on the backup
             o["revert"] = _resolve(rec, "r1", tc, te, tc)
         f = o["failover"]
