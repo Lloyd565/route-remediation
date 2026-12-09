@@ -103,3 +103,93 @@ def test_net_bfd_peers_up(six_net):
         inject.bfd(six_net, False)
     # Off again: other methods' runs must not get BFD's help.
     wait_for(lambda: "10.2.14.4" not in bfd_peers("r1"), timeout=15, what="bfd removed")
+
+
+# --- Task 3: outcome attribution (pure) -----------------------------------------------
+
+PRI_NH, BAK_NH = "10.255.0.1", "10.255.0.2"
+
+
+def P(*pairs):  # P(0, PRI_NH, 22, BAK_NH) -> path transitions
+    return [{"t": t, "nh": nh} for t, nh in zip(pairs[::2], pairs[1::2])]
+
+
+def applied(exit_, t_apply, t_verified):
+    return {"event": "applied", "t": t_verified, "exit": exit_, "t_apply": t_apply,
+            "t_verified": t_verified}
+
+
+def rec(**kw):
+    base = {"method": "threshold", "fault": "gradual", "t_violation": 10.0, "t_clear": 80.0,
+            "t_end": 140.0, "path": P(0, PRI_NH), "events": [], "marks": []}
+    return {**base, **kw}
+
+
+def outcome(**kw):
+    from experiments.outcome import outcome as f
+    return f(rec(**kw))
+
+
+def test_settle_requires_hold():
+    from experiments.outcome import settle
+    path = P(0, PRI_NH, 10, BAK_NH, 12, PRI_NH, 20, BAK_NH)
+    assert settle(path, BAK_NH, 0, 40) == 20  # the 10..12 blip does not count
+
+
+def test_gradual_loop_failover_and_revert():
+    o = outcome(path=P(0, PRI_NH, 22, BAK_NH, 86, PRI_NH),
+                events=[applied("r2", 21, 22), applied("r1", 85, 86)])
+    assert o["failover"]["by"] == "loop" and o["failover"]["s"] == 12
+    assert o["revert"]["by"] == "loop" and o["revert"]["s"] == 6
+    assert o["success"] and o["mttr_s"] == 12 and o["applied"] == 2
+
+
+def test_gradual_protocol_rescue_not_success():
+    o = outcome(path=P(0, PRI_NH, 60, BAK_NH, 82, PRI_NH))
+    assert o["failover"]["by"] == "protocol"
+    assert not o["success"] and o["protocol_rescue"]
+
+
+def test_static_gradual_protocol_success():
+    o = outcome(method="static", path=P(0, PRI_NH, 60, BAK_NH, 82, PRI_NH))
+    assert o["success"] and not o["protocol_rescue"]
+
+
+FLAP = [{"t": 0, "what": "down"}, {"t": 3, "what": "up"}]
+
+
+def flap(**kw):
+    return outcome(fault="flap", t_violation=0.0, t_clear=3.0, t_end=80.0, marks=FLAP, **kw)
+
+
+def test_flap_protocol_first_not_credited_to_loop():
+    o = flap(path=P(0, PRI_NH, 0.2, BAK_NH, 5, PRI_NH), events=[applied("r2", 4, 4.5)])
+    assert o["failover"]["by"] == "protocol" and o["failover"]["s"] == 0.2
+    assert o["success"] and o["mttr_s"] == 0.2  # riding it out is fine
+
+
+def test_flap_pinned_on_backup_fails():
+    assert not flap(path=P(0, PRI_NH, 0.2, BAK_NH))["success"]
+
+
+def test_flap_change_onto_dead_link_fails():
+    o = flap(path=P(0, PRI_NH, 0.2, BAK_NH, 5, PRI_NH), events=[applied("r1", 1.5, 2.0)])
+    assert not o["success"]
+
+
+def metric(**kw):
+    return outcome(fault="metric", t_violation=0.0, t_clear=60.0, t_end=90.0, **kw)
+
+
+def test_metric_fix_by_loop():
+    o = metric(path=P(0, PRI_NH, 1, BAK_NH, 9, PRI_NH), events=[applied("r1", 8, 9)])
+    assert o["fix"] == {"t": 9, "s": 9, "by": "loop"} and o["success"] and o["mttr_s"] == 9
+
+
+def test_metric_never_effective():
+    o = metric(path=P(0, PRI_NH))
+    assert not o["fault_effective"] and not o["success"] and o["fix"] is None
+
+
+def test_metric_static_fails():
+    assert not metric(method="static", path=P(0, PRI_NH, 1, BAK_NH))["success"]
