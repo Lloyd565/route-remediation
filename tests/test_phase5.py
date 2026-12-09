@@ -240,7 +240,8 @@ def test_tool_apply_maps_proposal():
 
 
 def test_tool_apply_string_not_coerced():
-    rem = Remediator(None, probe=lambda net, i: {"link_up": True, "loss_pct": 0.0})
+    rem = Remediator(None, probe=lambda net, i: {"link_up": True, "loss_pct": 0.0},
+                     lps=lambda: {"r1": 200, "r2": 100})
     r = call(box(rem), "apply_local_preference", router_id="r2", prefix=H2_LAN, preference_val="250")
     assert r["status"] == "rejected"
 
@@ -463,7 +464,7 @@ class CheckingRemediator(Remediator):
     """Real rule_check, fake apply: shows what the live model would have done."""
 
     def __init__(self):
-        super().__init__(None, probe=lambda net, i: FAKE_LOSS[i])
+        super().__init__(None, probe=lambda net, i: FAKE_LOSS[i], lps=lambda: {"r1": 200, "r2": 100})
         self.checked = []
 
     def execute(self, p):
@@ -544,6 +545,34 @@ def test_net_live_agent_loss_ramp(six_net, mode):
     toks = sum(ep["prompt_tokens"] + ep["completion_tokens"] for ep in lp.episodes)
     print(f"  {mode}: episodes={len(lp.episodes)} requests={reqs} tokens={toks}")
     assert reqs <= 15
+
+
+def test_net_second_incident_after_r1_raised(six_net):
+    """Agent reverts by RAISING r1. A later failover must be predicted from the live
+    lps: with baseline assumptions, r2 lp 300 was predicted to win (it ties r1's 300 or
+    loses to 400) and got rolled back; now the prediction matches what BGP does."""
+    from gateway.remediate import read_edge_lps
+    reset_edges()
+    ok = lambda net, i: {"link_up": True, "loss_pct": 0.0}  # noqa: E731
+
+    def run(router, lp):  # fresh Remediator per step: no cooldown between steps
+        res = Remediator(six_net, probe=ok).execute(
+            {"router": router, "prefix": H2_LAN, "local_pref": lp, "reason": "t"})
+        nh = (get_best_path("r3", H2_LAN) or {}).get("next_hop")
+        print(f"  {router} lp {lp}: {res['status']} exit={res['exit']} nh={nh} lps={read_edge_lps()}")
+        return res, nh
+    try:
+        res, nh = run("r2", 300)                  # incident 1: failover
+        assert (res["status"], res["exit"], nh) == ("applied", "r2", "10.255.0.2")
+        assert read_edge_lps() == {"r1": 200, "r2": 300}
+        res, nh = run("r1", 400)                  # agent-style revert: raise r1
+        assert (res["status"], res["exit"], nh) == ("applied", "r1", "10.255.0.1")
+        res, nh = run("r2", 300)                  # incident 2: 300 < r1's 400
+        assert (res["status"], res["exit"], nh) == ("applied", "r1", "10.255.0.1")
+        res, nh = run("r2", 500)                  # outbids r1: real failover
+        assert (res["status"], res["exit"], nh) == ("applied", "r2", "10.255.0.2")
+    finally:
+        reset_edges()
 
 
 # --- review fixes -------------------------------------------------------------------------

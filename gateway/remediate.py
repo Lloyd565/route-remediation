@@ -11,8 +11,8 @@ neighbor is derived from the router (each edge router has exactly one WAN peer).
 import contextlib
 import time
 
-from gateway.vtysh import (apply_local_pref, get_best_path, restore_config,
-                           snapshot_config, vtysh)
+from gateway.vtysh import (DEFAULT_LOCAL_PREF, apply_local_pref, get_best_path,
+                           restore_config, snapshot_config, vtysh)
 from telemetry.probe import get_link_packet_loss, link_ends
 from topo.six_router import WAN_POLICY
 
@@ -37,20 +37,35 @@ def loopback(router):
     return f"10.255.0.{router[1:]}"
 
 
-def expected_exit(p):
-    """Edge router that wins egress after `p` is applied (ties -> r1, the primary:
-    equal lp falls through to lower router-id)."""
-    # ponytail: assumes the other edge is at its baseline lp. True while only r2's
-    # seq 5 is ever touched; read the live lp if the agent starts changing both edges.
-    lps = {r: lp for r, (_, lp) in EDGES.items()}
+def read_edge_lps():
+    """{edge: effective local-pref of its own eBGP path to H2_LAN, or None if it has none}.
+
+    Read from the BGP table, after inbound policy: this sees the agent's seq 5 on EITHER
+    edge and a faulty baseline entry alike. The edge keeps its eBGP path (with locPrf)
+    even when the other edge's iBGP path is best.
+    """
+    lps = {}
+    for r in EDGES:
+        paths = vtysh(r, f"show bgp ipv4 unicast {H2_LAN} json", json_out=True).get("paths", [])
+        ext = [x for x in paths if x.get("peer", {}).get("type") == "external"]
+        lps[r] = ext[0].get("locPrf", DEFAULT_LOCAL_PREF) if ext else None
+    return lps
+
+
+def expected_exit(p, lps=None):
+    """Edge router that wins egress after `p` is applied, given the edges' current
+    local-prefs `lps` (default: baseline). Ties -> r1, the primary: equal lp falls
+    through to lower router-id. An edge without a path (None) cannot win."""
+    lps = dict(lps or {r: lp for r, (_, lp) in EDGES.items()})
     lps[p["router"]] = p["local_pref"]
-    return max(sorted(lps), key=lambda r: lps[r])  # sorted -> r1 wins ties
+    return max(sorted(lps), key=lambda r: -1 if lps[r] is None else lps[r])  # sorted -> r1 wins ties
 
 
 class Remediator:
     def __init__(self, net, probe=get_link_packet_loss, clock=time.monotonic,
-                 verify_timeout=VERIFY_TIMEOUT_S):
-        self.net, self.probe, self.clock = net, probe, clock
+                 verify_timeout=VERIFY_TIMEOUT_S, lps=read_edge_lps):
+        self.net, self.probe, self.clock, self.lps = net, probe, clock, lps
+        self._exit = None  # rule_check's prediction, reused by verify
         self.verify_timeout = verify_timeout
         self._last_applied = None
         self.last_result = None
@@ -67,7 +82,10 @@ class Remediator:
         if type(lp) is not int or not LP_RANGE[0] <= lp <= LP_RANGE[1]:
             return False, "local_pref must be int in [0, 1000]"
         # Never steer egress onto a broken link (e.g. failing over to a dead backup).
-        intf = wan_intf(expected_exit(p))
+        # Predict from LIVE local-prefs: the agent may have raised r1 in an earlier
+        # episode, so assuming baselines would mispredict (and roll back) a failover.
+        self._exit = expected_exit(p, self.lps())
+        intf = wan_intf(self._exit)
         s = self.probe(self.net, intf)
         if not s["link_up"] or s["loss_pct"] >= LOSS_HIGH:
             return False, f"target link unhealthy: {intf}"
@@ -90,7 +108,8 @@ class Remediator:
           rolled_back     apply or verify failed, snapshot restored
           rollback_failed restore itself failed: config on `router` may be dirty
         """
-        res = {"status": "rejected", "reason": "", "t_apply": None, "t_verified": None}
+        res = {"status": "rejected", "reason": "", "t_apply": None, "t_verified": None,
+               "exit": None}
         try:
             ok, res["reason"] = self.rule_check(p)
         except Exception as e:  # probe failed: link health unproven -> fail closed
@@ -99,7 +118,8 @@ class Remediator:
         if not ok:
             return res
         router = p["router"]
-        want = loopback(expected_exit(p))
+        res["exit"] = self._exit
+        want = loopback(self._exit)
         try:
             nbr = link_ends(self.net, wan_intf(router))[1]
             snap = snapshot_config(router)

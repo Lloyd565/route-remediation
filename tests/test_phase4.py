@@ -28,44 +28,67 @@ def down_probe(net, intf):
 P = {"router": "r2", "prefix": H2_LAN, "local_pref": 250, "reason": "t"}
 
 
+def base_lps():
+    """Offline stand-in for read_edge_lps: both edges at their baseline."""
+    return {"r1": 200, "r2": 100}
+
+
 # --- rule-checker (no root) ----------------------------------------------------
 
 def test_rule_accepts_valid():
-    assert Remediator(None, probe=ok_probe).rule_check(P) == (True, "ok")
+    assert Remediator(None, lps=base_lps, probe=ok_probe).rule_check(P) == (True, "ok")
 
 
 def test_rule_non_edge():
-    assert Remediator(None, probe=ok_probe).rule_check({**P, "router": "r3"}) == \
+    assert Remediator(None, lps=base_lps, probe=ok_probe).rule_check({**P, "router": "r3"}) == \
         (False, "router not an edge router")
 
 
 def test_rule_prefix_scope():
-    assert Remediator(None, probe=ok_probe).rule_check({**P, "prefix": "10.0.1.0/24"}) == \
+    assert Remediator(None, lps=base_lps, probe=ok_probe).rule_check({**P, "prefix": "10.0.1.0/24"}) == \
         (False, "prefix out of scope")
 
 
 @pytest.mark.parametrize("lp", [-1, 1001, "250", 250.0, True])
 def test_rule_lp_range_and_type(lp):
     # LLM output arrives as JSON: a string/float/bool must be refused, not coerced.
-    assert Remediator(None, probe=ok_probe).rule_check({**P, "local_pref": lp}) == \
+    assert Remediator(None, lps=base_lps, probe=ok_probe).rule_check({**P, "local_pref": lp}) == \
         (False, "local_pref must be int in [0, 1000]")
 
 
 def test_rule_target_link_down():
-    assert Remediator(None, probe=down_probe).rule_check(P) == (False, "target link unhealthy: r2-r5")
+    assert Remediator(None, lps=base_lps, probe=down_probe).rule_check(P) == (False, "target link unhealthy: r2-r5")
 
 
 def test_rule_revert_checks_primary_link():
     # lp 100 on r2 sends egress to r1, so it is r1-r4 that must be healthy.
     seen = []
-    r = Remediator(None, probe=lambda net, intf: seen.append(intf) or down_probe(net, intf))
+    r = Remediator(None, lps=base_lps, probe=lambda net, intf: seen.append(intf) or down_probe(net, intf))
     assert r.rule_check({**P, "local_pref": 100}) == (False, "target link unhealthy: r1-r4")
+    assert seen == ["r1-r4"]
+
+
+def test_expected_exit_uses_live_lps():
+    # After an agent revert raised r1 to 400, r2 needs MORE than 400 to take egress.
+    live = {"r1": 400, "r2": 300}
+    assert expected_exit({**P, "local_pref": 300}, live) == "r1"
+    assert expected_exit({**P, "local_pref": 500}, live) == "r2"
+    assert expected_exit({**P, "router": "r1", "local_pref": 300}, {"r1": 200, "r2": 300}) == "r1"  # tie
+    assert expected_exit({**P, "local_pref": 50}, {"r1": None, "r2": 300}) == "r2"  # r1 has no path
+
+
+def test_rule_checks_link_of_live_winner():
+    # r1 at 400 (earlier revert): r2 lp 300 leaves egress on r1, so r1-r4 is checked.
+    seen = []
+    r = Remediator(None, lps=lambda: {"r1": 400, "r2": 100},
+                   probe=lambda net, intf: seen.append(intf) or down_probe(net, intf))
+    assert r.rule_check({**P, "local_pref": 300}) == (False, "target link unhealthy: r1-r4")
     assert seen == ["r1-r4"]
 
 
 def test_rule_cooldown():
     times = iter([5.0, 11.0])
-    r = Remediator(None, probe=ok_probe, clock=lambda: next(times))
+    r = Remediator(None, lps=base_lps, probe=ok_probe, clock=lambda: next(times))
     r._last_applied = 0.0
     assert r.rule_check(P) == (False, "cooldown")
     assert r.rule_check(P) == (True, "ok")
@@ -96,7 +119,7 @@ def test_net_execute_failover_and_back(six_net):
 def test_net_forced_rollback(six_net, monkeypatch):
     # lp 150 keeps egress on r1, but we claim it should move to r2: verify must
     # fail, and the pipeline must leave r2's config exactly as it found it.
-    monkeypatch.setattr(remediate, "expected_exit", lambda p: "r2")
+    monkeypatch.setattr(remediate, "expected_exit", lambda p, lps=None: "r2")
     before = snapshot_config("r2")
     res = Remediator(six_net, verify_timeout=3).execute({**P, "local_pref": 150})
     print(f"  {res}")
@@ -309,26 +332,26 @@ def fake_frr(monkeypatch):
 
 
 def test_execute_probe_error_fails_closed():
-    res = Remediator(None, probe=boom).execute(P)
+    res = Remediator(None, lps=base_lps, probe=boom).execute(P)
     assert res["status"] == "rejected" and res["reason"].startswith("rule_check error")
 
 
 def test_execute_verify_exception_rolls_back(fake_frr, monkeypatch):
     monkeypatch.setattr(remediate, "get_best_path", boom)  # e.g. empty JSON mid-reload
-    res = Remediator(None, probe=ok_probe, verify_timeout=0.3).execute(P)
+    res = Remediator(None, lps=base_lps, probe=ok_probe, verify_timeout=0.3).execute(P)
     assert res["status"] == "rolled_back" and fake_frr["restore"] == 1
 
 
 def test_execute_apply_exception_rolls_back(fake_frr, monkeypatch):
     monkeypatch.setattr(remediate, "apply_local_pref", boom)
-    res = Remediator(None, probe=ok_probe).execute(P)
+    res = Remediator(None, lps=base_lps, probe=ok_probe).execute(P)
     assert res["status"] == "rolled_back" and fake_frr["restore"] == 1
 
 
 def test_execute_restore_failure_is_distinct(fake_frr, monkeypatch):
     monkeypatch.setattr(remediate, "get_best_path", lambda *a: None)
     monkeypatch.setattr(remediate, "restore_config", boom)
-    res = Remediator(None, probe=ok_probe, verify_timeout=0.3).execute(P)
+    res = Remediator(None, lps=base_lps, probe=ok_probe, verify_timeout=0.3).execute(P)
     assert res["status"] == "rollback_failed"
 
 
@@ -338,7 +361,7 @@ def test_execute_soft_clear_failure_still_rolled_back(fake_frr, monkeypatch):
     def vt(*a, **k):
         raise VtyshError("clear failed")
     monkeypatch.setattr(remediate, "vtysh", vt)
-    res = Remediator(None, probe=ok_probe, verify_timeout=0.3).execute(P)
+    res = Remediator(None, lps=base_lps, probe=ok_probe, verify_timeout=0.3).execute(P)
     assert res["status"] == "rolled_back" and fake_frr["restore"] == 1
 
 
